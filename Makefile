@@ -15,3 +15,14 @@ quorum-test:
 .PHONY: cluster
 cluster:
 	python3 launch_cluster.py
+
+.PHONY: hosted-up hosted-down hosted-logs hosted-status
+HOSTED = docker compose --env-file .env.hosted -f compose.yaml -f compose.hosted.yaml
+hosted-up:
+	$(HOSTED) up -d --build
+hosted-down:
+	$(HOSTED) down
+hosted-logs:
+	$(HOSTED) logs -f --tail=80
+hosted-status:
+	$(HOSTED) ps

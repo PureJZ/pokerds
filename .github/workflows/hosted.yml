@@ -1,0 +1,16 @@
+name: Hosted deployment validation
+on: [push, pull_request]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      POKERDS_DOMAIN: poker.example.org
+      POKERDS_PUBLIC_URL: https://poker.example.org
+      POKERDS_WORKER_KEY: ci-ephemeral
+      # Public test fixture only, not an actual demo credential.
+      POKERDS_DEMO_HASH: '$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG'
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose -f compose.yaml -f compose.hosted.yaml config --quiet
+      - run: docker compose -f compose.yaml -f compose.hosted.yaml run --rm --no-deps edge caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - run: docker run --rm -v "$PWD/deploy/nginx-hosted.conf:/etc/nginx/conf.d/default.conf:ro" --add-host gateway1:127.0.0.1 --add-host gateway2:127.0.0.1 nginx:1.27-alpine nginx -t

@@ -1,0 +1,19 @@
+{
+    admin off
+}
+{$POKERDS_DOMAIN} {
+    basic_auth {
+        player {env.POKERDS_DEMO_HASH}
+    }
+    header {
+        Strict-Transport-Security "max-age=86400"
+        Referrer-Policy "no-referrer"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        -Server
+    }
+    reverse_proxy proxy:8080 {
+        header_up -Authorization
+        flush_interval -1
+    }
+}

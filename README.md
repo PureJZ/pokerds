@@ -138,3 +138,7 @@ python3 launch_cluster.py --workers 4 --policy weighted --journal cluster.sqlite
 The launcher creates separate loopback processes, sets an ephemeral worker RPC key unless provided, displays process IDs for failure testing, and cleans up children when stopped. It does not respawn killed workers, so deliberate failures remain visible. It enables automatic rebalancing every 15 seconds by default; use --rebalance-interval 0 for fixed-placement experiments. Existing SSH port forwarding works unchanged.
 
 For heterogeneous-load experiments on fresh clusters, use `python3 skew_benchmark.py --tables 12 --hot 3 --hands 4 --hot-multiplier 5 --out skew.csv`. Compare fixed `--policy least`, `weighted`, `two-choice` and `round-robin` configurations, keeping the rebalance interval constant. The script records application activity imbalance (max worker score / mean), before/after assignments and new-room placement. This is not CPU utilization; completed hot workloads can decay while subsequent rooms are created.
+
+## Deploy a password-gated HTTPS demo
+
+See [the hosted deployment guide](docs/deployment.md#hosted-class-demo-recommended). Provision your own authorized Docker VPS and DNS hostname, then run `python3 deploy/setup_hosted.py YOUR_HOSTNAME` and `make hosted-up`. The hosted Compose overlay adds Caddy-managed HTTPS, shared demo credentials, global Nginx resource limits and automatic container restarts without changing the local development defaults. No hosting account or domain is automatically created.
