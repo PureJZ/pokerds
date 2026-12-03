@@ -107,3 +107,14 @@ The default server remains the tested single-coordinator implementation. An alte
 ### Quorum-mode retry safety
 
 Create, join, start, action and player controls accept optional request IDs. The quorum gateway stores up to 128 recent request receipts per table atomically with state. A repeated identical request returns the original seat token for join or the current state projection for other operations; a conflicting payload with the same ID is rejected. IDs must be unique, unpredictable and treated as private for join. Room creation derives a stable room identifier from its request ID. This is bounded deduplication, not perpetual exactly-once delivery. The browser automatically retries transient failures with the same ID only in quorum mode.
+
+## One-command quorum cluster (Docker Compose)
+
+Docker with Compose v2 is optional; the ordinary `make run` still needs only Python. For a disposable local lab cluster:
+
+```sh
+export POKERDS_WORKER_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+make quorum-up
+```
+
+Open http://localhost:8080. This runs 3 etcd members, 2 speculative game workers, 2 independent gateways, and an Nginx front door. Only the loopback proxy port is published. If 8080 is taken, export POKERDS_PORT=8088 before launch. All containers are on a private Compose network; this is a single-host lab topology, not public production deployment. The etcd data volumes survive normal shutdown (`make quorum-down`); use a new Compose project or deliberately remove its volumes only for disposable experiments. The Nginx front door is itself a single point of failure. The separate real-quorum GitHub Actions workflow starts a disposable cluster, stops a gateway and one etcd member, verifies operation, then removes a second member and verifies failed-closed behavior and recovery. `make quorum-test` is destructive to running services; run it only on a disposable test cluster. Do not run against active games.

@@ -7,3 +7,7 @@ __pycache__/
 *.sqlite-wal
 *.sqlite-shm
 *.csv
+
+.env
+.env.*
+!.env.example
