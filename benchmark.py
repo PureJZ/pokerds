@@ -84,7 +84,8 @@ def main():
                  mean_ms=round(statistics.mean(samples),3) if samples else None,
                  p50_ms=percentile(samples,.50),p95_ms=percentile(samples,.95),
                  p99_ms=percentile(samples,.99),errors=len(errors),policy=after["policy"],
-                 replica_target=after["replicas"],
+                 replica_target=after["replicas"],replication=after.get("replication","snapshot"),
+                 delta_writes=delta.get("delta_writes",0),checkpoint_writes=delta.get("checkpoint_writes",0),
                  replica_bytes=delta.get("replica_bytes",0),
                  failovers=delta.get("failovers",0),degraded_commits=delta.get("degraded_commits",0))
     print(json.dumps(dict(summary=summary,error_details=errors,metric_delta=delta),indent=2))

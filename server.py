@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from secrets import token_hex
 from poker import Table, VARIANTS
+from replication import Replica, event, digest
 
 MAX_BODY = 1024 * 1024
 TABLE_PATH = re.compile(r"^/api/tables/([0-9]+-[0-9a-f]{16})(?:/(join|start|action))?$")
@@ -26,13 +27,24 @@ class APIError(Exception):
 
 
 class Worker:
-    def __init__(self):
+    def __init__(self, lock_scope="table"):
         self.tables = {}
         self.replicas = {}
         self.lock = threading.RLock()
+        self.table_locks = {}
+        self.lock_scope = lock_scope
 
     def dispatch(self, method, path, query, data):
+        match = TABLE_PATH.fullmatch(path)
+        parts = path.split("/")
+        ident = match.group(1) if match else (
+            parts[3] if len(parts)==4 and parts[1]=="internal" else
+            data.get("id") if path=="/api/tables" and method=="POST" else None)
+        if not isinstance(ident,str) or not re.fullmatch(r"[0-9]+-[0-9a-f]{16}",ident):
+            ident = None
         with self.lock:
+            guard = self.lock if self.lock_scope=="global" or ident is None else self.table_locks.setdefault(ident,threading.RLock())
+        with guard:
             if path == "/health" and method == "GET":
                 return 200, {"tables": len(self.tables), "replicas": len(self.replicas)}
             # Internal RPC endpoints must never be reachable through the public gateway.
@@ -43,15 +55,21 @@ class Worker:
                     raise APIError(400, "Invalid internal table ID")
                 if op == "replica" and method == "GET":
                     if ident not in self.replicas: raise APIError(404, "Replica missing")
-                    return 200, self.replicas[ident]
+                    return 200, self.replicas[ident].replay()
+                if op == "delta" and method == "POST":
+                    if ident not in self.replicas: raise APIError(409,"Checkpoint required")
+                    try: self.replicas[ident].append(data["record"])
+                    except (ValueError,KeyError): raise APIError(409,"Checkpoint required")
+                    return 200, {"version":self.replicas[ident].current["version"],
+                                 "digest":digest(self.replicas[ident].current)}
                 if op in ("restore", "replica") and method == "POST":
                     snap = data["snapshot"]
                     if snap["id"] != ident: raise APIError(400, "Snapshot ID mismatch")
                     if op == "restore":
-                        self.tables[ident] = Table.restore(snap)
+                        with self.lock: self.tables[ident] = Table.restore(snap)
                     else:
-                        self.replicas[ident] = snap
-                    return 200, {"version": snap["version"]}
+                        with self.lock: self.replicas[ident] = Replica(snap)
+                    return 200, {"version": snap["version"], "digest":digest(snap)}
                 if op == "execute" and method == "POST":
                     action = data.get("action")
                     if action not in ("create", "join", "start", "action"):
@@ -74,7 +92,7 @@ class Worker:
                         raise APIError(400, "Table name must contain 1–64 characters")
                     if ident in self.tables:
                         raise APIError(409, "Table ID exists")
-                    self.tables[ident] = Table(ident, name.strip(), data.get("variant"), data.get("rules"))
+                    with self.lock: self.tables[ident] = Table(ident, name.strip(), data.get("variant"), data.get("rules"))
                     return 201, self.tables[ident].summary()
             match = TABLE_PATH.fullmatch(path)
             if not match:
@@ -140,6 +158,7 @@ class Entry:
     def __init__(self, owner, snapshot):
         self.owner, self.snapshot = owner, snapshot
         self.backups = set()
+        self.backup_versions = {}
         self.lock = threading.RLock()
         self.needs_restore = False
         self.changed = threading.Condition(self.lock)
@@ -147,10 +166,14 @@ class Entry:
 
 class Gateway:
     """Single live coordinator; serializes each table and commits complete snapshots."""
-    def __init__(self, workers, replicas=1, policy="least", journal=None, admin_token=None):
+    def __init__(self, workers, replicas=1, policy="least", journal=None, admin_token=None, replication="delta", checkpoint_every=16):
         self.workers = [w.rstrip("/") for w in workers]
         self.replicas = max(0, min(replicas, len(workers)-1))
         self.policy = policy
+        if replication not in ("snapshot","delta"): raise ValueError("Unknown replication mode")
+        if checkpoint_every<1: raise ValueError("Invalid checkpoint interval")
+        self.replication = replication
+        self.checkpoint_every = checkpoint_every
         self.next_worker = 0
         self.schedule_lock = threading.Lock()
         self.entries = {}
@@ -215,24 +238,43 @@ class Gateway:
                 if i in ids: return i
         return min(available, key=lambda w: (w["tables"], w["id"]))["id"]
 
-    def replicate(self, ident, entry):
-        """Best effort synchronous replication; commit can proceed in degraded mode."""
+    def replicate(self, ident, entry, previous=None):
+        """Send consecutive deltas, or a checkpoint after a gap or interval."""
         backups = set()
+        versions = {}
+        state = entry.snapshot
+        version = state["version"]
+        record = (event(previous,state) if previous is not None and
+                  version==previous["version"]+1 else None)
         if self.replicas:
             order = sorted((i for i in range(len(self.workers)) if i != entry.owner),
                            key=lambda i: (i not in entry.backups, i))
             for i in order:
                 try:
-                    code, result = self.rpc(i, "POST", "/internal/replica/"+ident,
-                                            data={"snapshot": entry.snapshot})
-                    if code == 200 and result["version"] == entry.snapshot["version"]:
+                    use_delta = (self.replication=="delta" and record is not None and
+                                 version%self.checkpoint_every!=0 and
+                                 entry.backup_versions.get(i)==record["base"])
+                    code,result = 409,{}
+                    if use_delta:
+                        payload={"record":record}
+                        self.count("replica_bytes",len(json.dumps(payload).encode()))
+                        code,result=self.rpc(i,"POST","/internal/delta/"+ident,data=payload)
+                        if code==200: self.count("delta_writes")
+                        else: self.count("delta_fallbacks")
+                    if code!=200 or result.get("digest")!=digest(state):
+                        payload={"snapshot":state}
+                        self.count("replica_bytes",len(json.dumps(payload).encode()))
+                        code,result=self.rpc(i,"POST","/internal/replica/"+ident,data=payload)
+                        if code==200: self.count("checkpoint_writes")
+                    if code==200 and result.get("version")==version and result.get("digest")==digest(state):
                         backups.add(i)
+                        versions[i]=version
                         self.count("replica_writes")
-                        self.count("replica_bytes", len(json.dumps(entry.snapshot).encode()))
-                        if len(backups) >= self.replicas: break
+                        if len(backups)>=self.replicas: break
                 except APIError: pass
-        entry.backups = backups
-        if len(backups) < self.replicas: self.count("degraded_commits")
+        entry.backups=backups
+        entry.backup_versions=versions
+        if len(backups)<self.replicas: self.count("degraded_commits")
 
     def recover(self, ident, entry):
         start = time.monotonic()
@@ -297,7 +339,8 @@ class Gateway:
         if method == "GET" and path == "/api/metrics":
             with self.metrics_lock: metrics = dict(self.metrics)
             return 200, {"metrics": metrics, "tables": len(self.entries),
-                         "replicas": self.replicas, "policy": self.policy}
+                         "replicas": self.replicas, "policy": self.policy, "replication": self.replication,
+                         "checkpoint_every": self.checkpoint_every}
         if method == "GET" and path == "/api/tables":
             tables = []
             for entry in list(self.entries.values()):
@@ -344,9 +387,11 @@ class Gateway:
                     if code >= 300: return code, body
                     # No response is exposed until the gateway has accepted the new snapshot
                     # and attempted backup writes. A timed-out mutation is rolled back on restore.
+                    previous = entry.snapshot
                     self.persist(ident,entry.owner,body["snapshot"])
                     entry.snapshot = body["snapshot"]
-                    self.replicate(ident, entry)
+                    if entry.snapshot != previous:
+                        self.replicate(ident, entry, previous)
                     self.count("commits")
                     entry.changed.notify_all()
                     return code, self.decorate(body["result"], entry)
@@ -443,8 +488,11 @@ def main():
     parser.add_argument("--replicas", type=int, default=1)
     parser.add_argument("--policy", choices=["least", "round-robin"], default="least")
     parser.add_argument("--journal", help="Optional gateway SQLite path (private)")
+    parser.add_argument("--lock-scope", choices=["global","table"], default="table")
+    parser.add_argument("--replication", choices=["snapshot","delta"], default="delta")
+    parser.add_argument("--checkpoint-every", type=int, default=16)
     args = parser.parse_args()
-    app = Worker() if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy, args.journal, os.environ.get("POKERDS_ADMIN_TOKEN"))
+    app = Worker(args.lock_scope) if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy, args.journal, os.environ.get("POKERDS_ADMIN_TOKEN"), args.replication, args.checkpoint_every)
     port = args.port or (9001 if args.role == "worker" else 8080)
     server = ThreadingHTTPServer((args.host, port), Handler)
     server.app = app

@@ -59,3 +59,7 @@ python3 run_experiments.py --workers 1,2,3 --concurrency 5,10,20 --repeats 3 --o
 ```
 
 The experiment runner starts fresh local processes for each trial, writes raw observations to CSV, and generates three SVG graphs. These are **same-host** measurements, useful for development and replication comparisons, not evidence of physical-machine scale-out. See docs/evaluation.md for lab-machine methodology.
+
+## Incremental replication and table isolation
+
+The baseline is preserved at branch baseline/full-snapshot. Workers now default to independent table locks; start workers with --lock-scope global for the original lock design. Gateway flag --replication snapshot sends a complete checkpoint on each changed state; --replication delta (default) sends versioned, hashed state-field changes and checkpoints every --checkpoint-every updates (default 16). Missing or divergent replicas request a fresh checkpoint. Recovery replays the retained checkpoint and records. These are state-change records, not deterministic command events; the primary still returns a full snapshot to the gateway. The metric replica_bytes counts attempted serialized gateway-to-backup payload bytes, excluding HTTP framing; it is not total network bandwidth.

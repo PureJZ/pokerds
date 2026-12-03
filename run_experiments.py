@@ -12,7 +12,7 @@ from chaos_benchmark import port,ready
 ROOT=Path(__file__).resolve().parent
 
 
-def trial(workers, replicas, concurrency, tables, hands):
+def trial(workers, replicas, concurrency, tables, hands, replication='delta', lock_scope='table'):
     ports=set()
     while len(ports)<workers+1: ports.add(port())
     ports=list(ports)
@@ -24,15 +24,15 @@ def trial(workers, replicas, concurrency, tables, hands):
         procs.append(proc)
     try:
         for i in range(workers):
-            spawn(["worker","--port",str(ports[i])])
+            spawn(["worker","--port",str(ports[i]),"--lock-scope",lock_scope])
             ready(urls[i],"/health")
-        spawn(["gateway","--port",str(ports[-1]),"--workers",",".join(urls[:-1]),"--replicas",str(replicas)])
+        spawn(["gateway","--port",str(ports[-1]),"--workers",",".join(urls[:-1]),"--replicas",str(replicas),"--replication",replication])
         ready(urls[-1],"/api/workers")
         result=subprocess.run([sys.executable,str(ROOT/"benchmark.py"),"--url",urls[-1],
                                "--tables",str(tables),"--hands",str(hands),
                                "--concurrency",str(concurrency)],capture_output=True,text=True,timeout=600)
         if result.returncode: raise RuntimeError(result.stdout+" "+result.stderr)
-        return dict(workers=workers,**json.loads(result.stdout)["summary"])
+        return dict(workers=workers,lock_scope=lock_scope,**json.loads(result.stdout)["summary"])
     finally:
         for proc in procs:
             if proc.poll() is None: proc.terminate()
