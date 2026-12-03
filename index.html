@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PokerDS — Distributed poker</title>
+<style>
+:root{color-scheme:dark;--bg:#101715;--panel:#1b2521;--muted:#a1b4a9;--accent:#a6e0b5;--line:#36463d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);font:15px system-ui;color:#eef5f0}header{padding:20px 5vw;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}header b{font-size:23px;letter-spacing:-1px}header span,small,.muted{color:var(--muted)}
+main{max-width:1100px;margin:auto;padding:28px 20px}h1,h2,h3{margin:0 0 15px}h1{font-size:32px;letter-spacing:-1px}.layout{display:grid;grid-template-columns:1fr 290px;gap:18px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px;margin-bottom:16px}input,select,button{font:inherit;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:#121b17;color:#eef5f0}input,select{max-width:100%}button{cursor:pointer}button:hover:not(:disabled){border-color:var(--accent)}button.primary{background:var(--accent);color:#14241a;font-weight:700}button:disabled{opacity:.4;cursor:not-allowed}form,.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}label{display:grid;gap:6px}.tablelist{display:grid;gap:10px;margin-top:18px}.room,.worker{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:13px;border:1px solid var(--line);border-radius:10px}.worker{margin-bottom:8px}.felt{background:radial-gradient(ellipse at center,#295f45,#19422f);border:8px solid #46392d;border-radius:65px;min-height:240px;padding:30px 15px;text-align:center;display:grid;align-content:center;gap:12px}.cards{display:flex;justify-content:center;gap:6px;min-height:58px;flex-wrap:wrap}.card{background:#f6f1e7;color:#16251b;min-width:43px;height:58px;border-radius:6px;padding:6px;font-size:21px;font-weight:700;display:grid;place-items:center;border:2px solid transparent}.red{color:#bd3434}.back{background:#243a5a;color:#adbdde}.seats{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px;margin:18px 0}.seat{border:1px solid var(--line);padding:12px;border-radius:10px;min-width:0}.seat.turn{border:2px solid var(--accent)}.seat.fold{opacity:.48}.seat .cards{justify-content:flex-start;min-height:0;margin-top:10px}.seat .card{font-size:15px;min-width:29px;height:40px;padding:3px}.seat strong{overflow-wrap:anywhere}.error{color:#ffb4ab;min-height:22px;margin-top:8px}.hidden{display:none!important}#result{white-space:pre-wrap}#amount{width:110px}@media(max-width:750px){.layout{grid-template-columns:1fr}.felt{border-radius:40px}header{padding:15px}}
+</style></head>
+<body><header><b>♠ PokerDS</b><span>Distributed poker · Play chips only</span></header>
+<main>
+<div id="lobby"><h1>Find your table.</h1><p class="muted">Create a room, invite friends, and play across a cluster of game workers.</p>
+<div class="layout"><div><section class="panel"><h2>Create a table</h2><form id="create">
+<label>Table name<input id="roomName" maxlength="64" required placeholder="Friday night"></label>
+<label>Variant<select id="variant"><option value="holdem">Texas Hold'em</option><option value="omaha">Omaha</option><option value="pineapple">Crazy Pineapple</option></select></label>
+<button class="primary">Create room</button></form></section><section class="panel"><h2>Open tables</h2><div id="rooms" class="tablelist"></div></section></div>
+<aside class="panel"><h2>Cluster</h2><div id="workers"></div><small>Table placement: least table count</small></aside></div></div>
+<div id="game" class="hidden"><button id="back">← Lobby</button><h1 id="title" style="margin-top:20px"></h1><div class="layout"><div class="panel">
+<div class="felt"><small id="street"></small><div id="board" class="cards"></div><strong id="pot"></strong></div><div class="seats" id="seats"></div>
+<div id="result"></div><form id="join"><input id="playerName" maxlength="32" required placeholder="Your name"><button class="primary">Take a seat</button></form>
+<div id="play" class="hidden"><div class="controls"><button id="start" class="primary">Start next hand</button><button data-act="fold">Fold</button><button data-act="check">Check</button><button data-act="call">Call</button><input id="amount" type="number" min="10" step="1" value="20"><button data-act="raise">Raise to</button></div><p id="turnText" class="muted"></p><div id="discard" class="controls"></div></div>
+</div><aside class="panel"><h2>Table info</h2><p id="info"></p><button id="invite">Copy invitation</button><p class="muted">Blinds 5 / 10 · 1,000 starting chips · 2–6 players</p><small>Seat identity is saved per browser tab. Share the table URL with friends.</small></aside></div></div>
+<div id="error" class="error" role="alert"></div></main>
+<script>
+const $=id=>document.getElementById(id);
+const variants={holdem:"Texas Hold'em",omaha:"Omaha",pineapple:"Crazy Pineapple"};
+let room=null, state=null, busy=false, polling=false;
+const token=()=>room&&sessionStorage.getItem("seat:"+room);
+function error(message){$("error").textContent=message||""}
+async function api(path,data){
+ const res=await fetch("/api/"+path,data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+ const json=await res.json();if(!res.ok)throw Error(json.error||"Request failed");return json;
+}
+function el(tag,text,cls){const node=document.createElement(tag);node.textContent=text||"";if(cls)node.className=cls;return node}
+function cards(node,values,count=values.length){node.replaceChildren();for(let i=0;i<count;i++){const c=values[i];node.append(el("span",c?(c[0]==="T"?"10":c[0])+({s:"♠",h:"♥",c:"♣",d:"♦"}[c[1]]):"◆","card "+(c?(c[1]==="h"||c[1]==="d"?"red":""):"back")))}}
+function selectRoom(id){room=id;state=null;location.hash=id||"";$("lobby").classList.toggle("hidden",!!id);$("game").classList.toggle("hidden",!id);error("");}
+function render(s){
+ state=s;$("title").textContent=s.name;$("street").textContent=s.street.toUpperCase()+" · HAND "+s.hand;$("pot").textContent="Pot: "+s.pot;
+ cards($("board"),s.board);
+ $("seats").replaceChildren();
+ s.players.forEach((p,i)=>{const seat=el("div","","seat"+(s.turn===i?" turn":"")+(p.folded&&s.street!=="waiting"?" fold":""));seat.append(el("strong",p.name+(s.seat===i?" (you)":"")+(s.button===i?" · D":"")),el("div",p.chips+" chips", "muted"),el("small",p.street_paid?"Bet: "+p.street_paid:""));const c=el("div","","cards");cards(c,p.hole,p.card_count);seat.append(c);$("seats").append(seat)});
+ $("result").textContent=s.street==="finished"?s.result.map(r=>r.name+" receives "+r.amount+" chips").join(" · "):"";
+ const seated=s.seat!==null,waiting=["waiting","finished"].includes(s.street),myturn=seated&&s.turn===s.seat&&!waiting,discarding=s.street==="discard";
+ $("join").classList.toggle("hidden",seated||!waiting);$("play").classList.toggle("hidden",!seated);
+ $("start").disabled=busy||!waiting||s.players.filter(p=>p.chips>0).length<2;
+ const me=seated?s.players[s.seat]:null,owed=me?Math.max(0,s.bet-me.street_paid):0;
+ document.querySelectorAll("[data-act]").forEach(b=>{const a=b.dataset.act;b.disabled=busy||!myturn||discarding||(a==="check"&&owed>0)||(a==="call"&&owed===0)||(a==="raise"&&s.bet+s.min_raise-me.street_paid>me.chips);if(a==="call")b.textContent="Call "+(me?Math.min(owed,me.chips):0)});
+ $("amount").min=s.bet+s.min_raise;
+ if(document.activeElement!==$("amount"))$("amount").value=s.bet+s.min_raise;
+ $("turnText").textContent=myturn?(discarding?"Choose a card to discard.":"Your turn."):(waiting?"Waiting for a hand.":s.players[s.turn]?.name+"'s turn");
+ $("discard").replaceChildren();
+ if(myturn&&discarding)me.hole.forEach((c,i)=>{const b=el("button","Discard "+c);b.disabled=busy;b.onclick=()=>act("discard",i);$("discard").append(b)});
+ $("info").textContent=variants[s.variant]+" · Worker "+s.id.split("-")[0]+" · State version "+s.version;
+}
+async function refresh(){
+ if(polling||busy)return;polling=true;const current=room;
+ try{if(current){const s=await api("tables/"+current+"?token="+encodeURIComponent(token()||""));if(current===room&&!busy&&(!state||s.version>=state.version))render(s)}
+ else{const [r,w]=await Promise.all([api("tables"),api("workers")]);if(room)return;
+ $("rooms").replaceChildren();if(!r.tables.length)$("rooms").append(el("p","No tables yet.","muted"));r.tables.forEach(t=>{const row=el("div","","room");const text=el("div");text.append(el("strong",t.name),el("div",variants[t.variant]+" · "+t.seats+"/6 · "+t.street,"muted"));const b=el("button","Open");b.onclick=()=>{selectRoom(t.id);refresh()};row.append(text,b);$("rooms").append(row)});
+ $("workers").replaceChildren();w.workers.forEach(w=>{const row=el("div","","worker");row.append(el("strong","Worker "+w.id),el("small",w.online?w.tables+" tables":"Offline"));$("workers").append(row)})}}
+ catch(e){if(current===room)error(e.message)}finally{polling=false}
+}
+async function mutate(fn){if(busy)return;busy=true;error("");try{await fn()}catch(e){error(e.message)}finally{busy=false;if(state&&room)render(state);refresh()}}
+$("create").onsubmit=e=>{e.preventDefault();mutate(async()=>{const s=await api("tables",{name:$("roomName").value,variant:$("variant").value});selectRoom(s.id)})};
+$("join").onsubmit=e=>{e.preventDefault();mutate(async()=>{const r=await api("tables/"+room+"/join",{name:$("playerName").value});sessionStorage.setItem("seat:"+room,r.token);render(r.state)})};
+$("start").onclick=()=>mutate(async()=>render(await api("tables/"+room+"/start",{token:token()})));
+function act(action,amount){mutate(async()=>{const id=Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16)).join("-");render(await api("tables/"+room+"/action",{token:token(),action,amount,request_id:id,hand:state.hand}))})}
+document.querySelectorAll("[data-act]").forEach(b=>b.onclick=()=>act(b.dataset.act,Number($("amount").value)));
+$("back").onclick=()=>{selectRoom(null);refresh()};
+$("invite").onclick=async()=>{try{await navigator.clipboard.writeText(location.href);$("invite").textContent="Copied"}catch(e){error("Copy the URL from your address bar.")}};
+window.addEventListener("hashchange",()=>{const id=location.hash.slice(1)||null;if(id!==room){selectRoom(id);refresh()}});
+if(location.hash)selectRoom(location.hash.slice(1));refresh();setInterval(refresh,750);
+</script></body></html>
