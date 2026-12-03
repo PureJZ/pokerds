@@ -34,7 +34,7 @@ def public_origin(value):
     return parsed.scheme+"://"+parsed.netloc
 
 
-TABLE_PATH = re.compile(r"^/api/tables/([0-9]+-[0-9a-f]{16})(?:/(join|start|action))?$")
+TABLE_PATH = re.compile(r"^/api/tables/([0-9]+-[0-9a-f]{16})(?:/(join|start|action|control))?$")
 
 
 class APIError(Exception):
@@ -88,7 +88,7 @@ class Worker:
                     return 200, {"version": snap["version"], "digest":digest(snap)}
                 if op == "execute" and method == "POST":
                     action = data.get("action")
-                    if action not in ("create", "join", "start", "action"):
+                    if action not in ("create", "join", "start", "action", "control"):
                         raise APIError(400, "Invalid mutation")
                     payload = data["payload"]
                     route = "/api/tables" if action == "create" else "/api/tables/"+ident+"/"+action
@@ -108,7 +108,7 @@ class Worker:
                         raise APIError(400, "Table name must contain 1–64 characters")
                     if ident in self.tables:
                         raise APIError(409, "Table ID exists")
-                    with self.lock: self.tables[ident] = Table(ident, name.strip(), data.get("variant"), data.get("rules"))
+                    with self.lock: self.tables[ident] = Table(ident, name.strip(), data.get("variant"), data.get("rules"), data.get("password"), data.get("unlisted",False))
                     return 201, self.tables[ident].summary()
             match = TABLE_PATH.fullmatch(path)
             if not match:
@@ -125,11 +125,13 @@ class Worker:
                 name = data.get("name")
                 if not isinstance(name, str) or not name.strip() or len(name)>32:
                     raise APIError(400, "Player name must contain 1–32 characters")
-                token = table.join(name.strip())
+                token = table.join(name.strip(),data.get("password"))
                 return 201, {"token": token, "state": table.view(token)}
             token = data.get("token")
             if action == "start":
                 table.start(token)
+            elif action == "control":
+                table.player_control(token,data.get("command"),data.get("message"))
             elif action == "action":
                 table.act(token, data.get("action"), data.get("amount"),
                           data.get("request_id"), data.get("hand"))
@@ -180,7 +182,7 @@ class Entry:
         self.changed = threading.Condition(self.lock)
         self.activity = 0.0
         self.last_activity = time.monotonic()
-        self.last_migration = 0.0
+        self.last_migration = float("-inf")
 
 
 class Gateway:
@@ -423,7 +425,8 @@ class Gateway:
             tables = []
             for entry in list(self.entries.values()):
                 with entry.lock:
-                    tables.append(self.decorate(Table.restore(entry.snapshot).summary(), entry))
+                    summary=Table.restore(entry.snapshot).summary()
+                    if not summary["unlisted"]: tables.append(self.decorate(summary,entry))
             return 200, {"tables": tables}
         if method == "POST" and path == "/api/tables":
             with self.schedule_lock:

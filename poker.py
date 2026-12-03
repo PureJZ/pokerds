@@ -2,7 +2,8 @@
 from collections import Counter
 from copy import deepcopy
 from itertools import combinations
-from secrets import token_urlsafe, SystemRandom
+from secrets import token_urlsafe, SystemRandom, token_hex, compare_digest
+from hashlib import pbkdf2_hmac
 
 VARIANTS = {"holdem": 2, "omaha": 4, "pineapple": 3, "early-pineapple": 3,
             "shortdeck": 2, "competition": 3, "doubleboard": 2, "custom": 2}
@@ -80,10 +81,17 @@ def best_rank(hole, board, variant, rules=None):
 
 
 class Table:
-    def __init__(self, table_id, name, variant, options=None):
+    def __init__(self, table_id, name, variant, options=None, password=None, unlisted=False):
         if variant not in VARIANTS: raise ValueError("Unknown variant")
         self.id, self.name, self.variant = table_id, name, variant
         self.rules = rules_for(variant, options)
+        if type(unlisted) is not bool: raise ValueError("Invalid room visibility")
+        if password is not None and (not isinstance(password,str) or len(password)>100): raise ValueError("Invalid room password")
+        self.unlisted = unlisted or bool(password)
+        self.password_salt = token_hex(16) if password else None
+        self.password_hash = self.hash_password(password) if password else None
+        self.chat = []
+        self.hand_archive = []
         self.board2 = []
         self.resume_street = None
         self.history = []
@@ -102,14 +110,50 @@ class Table:
         self.result = []
         self.seen = set()
 
-    def join(self, name):
+    def hash_password(self, password):
+        return pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(self.password_salt),120000).hex()
+
+    def join(self, name, password=None):
+        if self.password_hash and (not isinstance(password,str) or len(password)>100 or not compare_digest(self.hash_password(password),self.password_hash)):
+            raise ValueError("Incorrect room password")
         if self.street not in ("waiting", "finished"): raise ValueError("Hand in progress")
         if len(self.players) >= self.rules["seats"]: raise ValueError("Table full")
         token = token_urlsafe(24)
-        self.players.append(dict(name=name[:32], token=token, chips=self.rules["stack"], hole=[], exposed=[],
+        self.players.append(dict(name=name[:32], token=token, chips=self.rules["stack"], hole=[], exposed=[], sitting_out=False,
                                  folded=True, paid=0, street_paid=0))
         self.version += 1
         return token
+
+    def player_control(self, token, command, message=None):
+        i = self.seat(token)
+        if i is None: raise ValueError("Invalid seat")
+        player = self.players[i]
+        if command == "chat":
+            if not isinstance(message,str) or not message.strip() or len(message)>250:
+                raise ValueError("Message must contain 1–250 characters")
+            self.chat.append({"name":player["name"],"text":message.strip()})
+            self.chat = self.chat[-40:]
+        elif command == "sitout":
+            player["sitting_out"] = not player.get("sitting_out",False)
+        elif command == "rebuy":
+            if self.street not in ("waiting","finished") or player["chips"] != 0:
+                raise ValueError("Rebuy only when busted between hands")
+            player["chips"] = self.rules["stack"]
+        elif command == "leave":
+            if self.street not in ("waiting","finished"):
+                raise ValueError("Leave after the current hand")
+            self.players.pop(i)
+            if i<=self.button: self.button-=1
+            self.history = []
+            self.seen.clear()
+            self.board,self.board2,self.result=[],[],[]
+            self.street="waiting"
+            self.pending.clear()
+            self.acted.clear()
+            for p in self.players:
+                p.update(hole=[],exposed=[],folded=True,paid=0,street_paid=0)
+        else: raise ValueError("Unknown player command")
+        self.version += 1
 
     def seat(self, token):
         return next((i for i,p in enumerate(self.players) if p["token"] == token), None)
@@ -136,7 +180,7 @@ class Table:
     def start(self, token):
         if self.seat(token) is None: raise ValueError("Join first")
         if self.street not in ("waiting", "finished"): raise ValueError("Hand in progress")
-        active = {i for i,p in enumerate(self.players) if p["chips"] > 0}
+        active = {i for i,p in enumerate(self.players) if p["chips"] > 0 and not p.get("sitting_out",False)}
         if len(active) < 2: raise ValueError("Need two funded seats")
         self.hand += 1
         self.version += 1
@@ -158,6 +202,7 @@ class Table:
         self.bet = self.min_raise = self.rules["big_blind"]
         self.pending = self.can_bet()
         self.progress(bb)
+        self.archive_if_finished()
 
     def act(self, token, action, amount=None, request_id=None, hand=None):
         i = self.seat(token)
@@ -220,6 +265,7 @@ class Table:
         self.history.append(dict(seat=i, action=action, amount=amount if action=="raise" else None))
         self.seen.add(key)
         self.version += 1
+        self.archive_if_finished()
 
     def progress(self, after):
         if len(self.live()) == 1:
@@ -286,6 +332,12 @@ class Table:
         self.street, self.turn = "finished", None
         self.pending.clear()
 
+    def archive_if_finished(self):
+        if self.street != "finished": return
+        self.hand_archive.append(dict(hand=self.hand,board=self.board[:],board2=self.board2[:],
+            awards=deepcopy(self.result),actions=[dict(name=self.players[a["seat"]]["name"],action=a["action"],amount=a["amount"]) for a in self.history]))
+        self.hand_archive=self.hand_archive[-10:]
+
     def snapshot(self):
         """Internal only: includes secret cards, seat tokens and retry history."""
         data = deepcopy(self.__dict__)
@@ -302,10 +354,11 @@ class Table:
         data["acted"] = set(data.get("acted",[]))
         data["seen"] = {tuple(key) for key in data["seen"]}
         table.__dict__.update(data)
+        for player in table.players: player.setdefault("sitting_out",False)
         return table
 
     def summary(self):
-        return dict(id=self.id, name=self.name, variant=self.variant, seats=len(self.players), street=self.street, rules=deepcopy(self.rules))
+        return dict(id=self.id, name=self.name, variant=self.variant, seats=len(self.players), street=self.street, rules=deepcopy(self.rules),unlisted=self.unlisted,locked=bool(self.password_hash))
 
     def view(self, token=None):
         seat = self.seat(token) if token else None
@@ -314,9 +367,9 @@ class Table:
         for i,p in enumerate(self.players):
             visible = i==seat or (showdown and not p["folded"])
             players.append(dict(name=p["name"],chips=p["chips"],paid=p["paid"],
-                                folded=p["folded"],hole=p["hole"][:] if visible else [],
+                                folded=p["folded"],sitting_out=p.get("sitting_out",False),hole=p["hole"][:] if visible else [],
                                 card_count=len(p["hole"]),street_paid=p["street_paid"],exposed=p.get("exposed",[])[:]))
         return dict(**self.summary(),players=players,seat=seat,board=self.board[:],board2=self.board2[:],button=self.button,
                     turn=self.turn,hand=self.hand,version=self.version,bet=self.bet,min_raise=self.min_raise,
                     pot=sum(p["paid"] for p in self.players) if self.street!="finished" else 0,
-                    result=self.result[:],history=self.history[-20:],can_raise=seat is not None and seat not in self.acted and len(self.can_bet()-{seat})>0)
+                    result=self.result[:],history=self.history[-20:],chat=deepcopy(self.chat),hand_archive=deepcopy(self.hand_archive),can_raise=seat is not None and seat not in self.acted and len(self.can_bet()-{seat})>0)
