@@ -85,3 +85,7 @@ Select a turn clock when creating a room (0/off or 5–180 seconds through API).
 ## Cluster administration and worker authentication
 
 Set POKERDS_ADMIN_TOKEN to a strong secret on the gateway and visit /admin. The console reports live worker load, ownership, replication, migration/failover events and timeout counts, and allows controlled migration/rebalancing. Set the same POKERDS_WORKER_KEY on every worker and gateway to require a shared HTTP header for all worker RPCs. This is optional for local tests; use it on trusted remote deployments and never expose worker ports. It is not encryption. Use an authorized HTTPS reverse proxy for browser access, keep secrets out of Git, and do not expose this prototype publicly without rate limits and further review. Admin tokens are held in console memory and sent in POST bodies, not URL query strings.
+
+## Network fault injection
+
+`python3 -m unittest test_network -v` runs actual HTTP worker traffic through controllable proxies. It injects a gateway-to-primary partition, duplicated action RPC, dropped post-execution response, and delayed backup update. Tests check chip conservation, monotonic version, duplicate suppression and stable ownership after a healed old worker. This does **not** establish split-brain safety across multiple gateways, which are not supported yet.
