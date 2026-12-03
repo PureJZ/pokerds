@@ -118,3 +118,7 @@ make quorum-up
 ```
 
 Open http://localhost:8080. This runs 3 etcd members, 2 speculative game workers, 2 independent gateways, and an Nginx front door. Only the loopback proxy port is published. If 8080 is taken, export POKERDS_PORT=8088 before launch. All containers are on a private Compose network; this is a single-host lab topology, not public production deployment. The etcd data volumes survive normal shutdown (`make quorum-down`); use a new Compose project or deliberately remove its volumes only for disposable experiments. The Nginx front door is itself a single point of failure. The separate real-quorum GitHub Actions workflow starts a disposable cluster, stops a gateway and one etcd member, verifies operation, then removes a second member and verifies failed-closed behavior and recovery. `make quorum-test` is destructive to running services; run it only on a disposable test cluster. Do not run against active games.
+
+### Default-mode retry receipts
+
+The ordinary single-coordinator gateway also stores up to 128 command receipts in the replicated table snapshot. Requests with a stable ID can be deduplicated across worker migration or gateway journal restart. A duplicate join returns the same seat credential; repeated create returns the same room. Browser retries use the same ID within a single request attempt sequence. Old IDs may be evicted and are not a permanent exactly-once guarantee. Keep join request IDs private. The quorum mode also retains its own atomic receipt ledger.

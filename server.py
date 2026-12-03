@@ -7,6 +7,7 @@ import time
 import os
 import sqlite3
 import hmac
+import hashlib
 import random
 from collections import Counter
 import urllib.error
@@ -40,6 +41,41 @@ TABLE_PATH = re.compile(r"^/api/tables/([0-9]+-[0-9a-f]{16})(?:/(join|start|acti
 class APIError(Exception):
     def __init__(self, status, message):
         self.status, self.message = status, message
+
+
+def command_fingerprint(action,payload):
+    return hashlib.sha256(json.dumps([action,payload],sort_keys=True,separators=(",",":")).encode()).hexdigest()
+
+
+def request_id(payload):
+    rid=payload.get("request_id")
+    if rid is not None and (not isinstance(rid,str) or not 1<=len(rid)<=100):
+        raise APIError(400,"Invalid request ID")
+    return rid
+
+
+def committed_receipt(table,action,payload):
+    rid=request_id(payload)
+    if rid is None:return None
+    receipt=next((x for x in table.command_receipts if x["id"]==rid),None)
+    if receipt is None:return None
+    if receipt["fingerprint"]!=command_fingerprint(action,payload):
+        raise APIError(409,"Request ID already used for a different command")
+    if action=="create":result=table.summary()
+    elif action=="join":
+        token=receipt["token"]
+        result={"token":token,"state":table.view(token)}
+    else:result=table.view(payload.get("token"))
+    return receipt["code"],result
+
+
+def remember_receipt(table,action,payload,code,result):
+    rid=request_id(payload)
+    if rid is None:return
+    receipt=dict(id=rid,fingerprint=command_fingerprint(action,payload),code=code)
+    if action=="join":receipt["token"]=result["token"]
+    table.command_receipts.append(receipt)
+    table.command_receipts=table.command_receipts[-128:]
 
 
 class Worker:
@@ -107,9 +143,20 @@ class Worker:
                         t=self.tables[ident]
                         t.expire(payload.get("serial"))
                         return 200, {"result":t.view(), "snapshot":t.snapshot()}
-                    if action == "create": payload = dict(payload, id=ident)
-                    code, result = self.dispatch("POST", route, {}, payload)
-                    return code, {"result": result, "snapshot": self.tables[ident].snapshot()}
+                    request_id(payload)
+                    table=self.tables.get(ident)
+                    if table:
+                        replay=committed_receipt(table,action,payload)
+                        if replay:
+                            code,result=replay
+                            return code,{"result":result,"snapshot":table.snapshot()}
+                    before=table.version if table else -1
+                    route_payload=dict(payload,id=ident) if action=="create" else payload
+                    code,result=self.dispatch("POST",route,{},route_payload)
+                    table=self.tables[ident]
+                    if table.version!=before:
+                        remember_receipt(table,action,payload,code,result)
+                    return code,{"result":result,"snapshot":table.snapshot()}
                 raise APIError(404, "Unknown internal operation")
             if path == "/api/tables":
                 if method == "GET":
@@ -482,10 +529,22 @@ class Gateway:
 
     def create_table(self,data):
         with self.schedule_lock:
+            rid=request_id(data)
+            if rid is not None:
+                key=hashlib.sha256(("create:"+rid).encode()).hexdigest()
+                ident=f"{int(key[:4],16)%len(self.workers)}-{key[4:20]}"
+                existing=self.entries.get(ident)
+                if existing:
+                    with existing.lock:
+                        result=committed_receipt(Table.restore(existing.snapshot),"create",data)
+                        if result:
+                            self.count("deduplicated")
+                            return result[0],self.decorate(result[1],existing)
+                    raise APIError(409,"Room creation request already used or expired")
             available = [w for w in self.health() if w["online"]]
             if not available: raise APIError(503, "No game workers available")
             i = self.place(available)
-            ident = f"{i}-{token_hex(8)}"
+            if rid is None:ident = f"{i}-{token_hex(8)}"
             code, body = self.rpc(i, "POST", "/internal/execute/"+ident,
                                  data={"action":"create", "payload": data})
             if code >= 300: return code, body
@@ -518,7 +577,7 @@ class Gateway:
             if path.endswith("/rebalance"): return 200,self.rebalance()
             return 200,self.migrate(data.get("table"),data.get("worker"))
         if method == "GET" and path == "/api/config":
-            return 200, {"public_url": self.public_url}
+            return 200, {"public_url": self.public_url,"retry_receipts":True}
         if method == "GET" and path == "/api/events":
             with self.events_lock:
                 return 200,{"events":[e for e in self.events if not self.entries.get(e["table"]) or not self.entries[e["table"]].snapshot.get("unlisted",False)]}
@@ -547,6 +606,11 @@ class Gateway:
         if not ((method == "GET" and action is None) or (method == "POST" and action)):
             raise APIError(405, "Method not allowed")
         with entry.lock:
+            if method=="POST":
+                replay=committed_receipt(Table.restore(entry.snapshot),action,data)
+                if replay:
+                    self.count("deduplicated")
+                    return replay[0],self.decorate(replay[1],entry)
             if entry.needs_restore: self.recover(ident, entry)
             self.expire_turn(ident,entry)
             for attempt in range(2):

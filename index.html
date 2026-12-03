@@ -33,7 +33,7 @@ header{background:linear-gradient(120deg,#1a2b22,#101715)}header b{color:var(--a
 <script>
 const $=id=>document.getElementById(id);
 const variants={holdem:"Texas Hold'em",omaha:"Omaha",pineapple:"Crazy Pineapple","early-pineapple":"Pineapple",shortdeck:"Short Deck",competition:"Discard & Reveal",doubleboard:"Double Board",custom:"Custom"};
-let quorumMode=false;
+let quorumMode=false,retryReceipts=false;
 function commandID(){return Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16).padStart(8,"0")).join("")}
 let clockOffset=0,replayFrames=[],replayIndex=0;
 function updateClock(){const deadline=state?.turn_deadline,seconds=state?.rules?.turn_seconds||0;$("clock").classList.toggle("hidden",!deadline||!seconds);if(!deadline||!seconds)return;const left=Math.max(0,deadline-Date.now()/1000-clockOffset);$("clockText").textContent=Math.ceil(left)+"s remaining";$("clockFill").style.width=Math.min(100,left/seconds*100)+"%";$("clockFill").style.background=left<5?"#e88f79":"#9ee6ae"}
@@ -52,7 +52,7 @@ function error(message){$("error").textContent=message||""}
 async function api(path,data){
  const body=data===undefined?undefined:JSON.stringify(data);
  const opts=body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body};
- const retryable=quorumMode&&data!==undefined&&!!data.request_id;
+ const retryable=retryReceipts&&data!==undefined&&!!data.request_id;
  for(let n=0;n<(retryable?3:1);n++){
    try{
      const res=await fetch("/api/"+path,opts);
@@ -115,7 +115,7 @@ function navigate(){const id=roomFrom(location.href);if(id!==room){selectRoom(id
 window.addEventListener("popstate",navigate);
 window.addEventListener("hashchange",navigate);
 const initial=roomFrom(location.href);if(initial)selectRoom(initial,"replace");
-api("config").then(c=>{publicURL=c.public_url;quorumMode=c.mode==="quorum";showInvite()}).catch(()=>{});
+api("config").then(c=>{publicURL=c.public_url;quorumMode=c.mode==="quorum";retryReceipts=quorumMode||!!c.retry_receipts;showInvite()}).catch(()=>{});
 refresh();setInterval(updateClock,200);setInterval(()=>{if(!room||!streamLive)refresh()},750);
 // A low-rate direct probe detects worker failure even during idle gameplay.
 setInterval(()=>{if(room&&streamLive)refresh()},3000);

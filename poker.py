@@ -95,6 +95,7 @@ class Table:
         self.password_hash = self.hash_password(password) if password else None
         self.chat = []
         self.hand_archive = []
+        self.command_receipts = []
         self.turn_deadline = None
         self.turn_serial = 0
         self.replay = []

@@ -26,7 +26,7 @@ class InviteTests(unittest.TestCase):
                 self.assertIn(b"PokerDS",response.read())
                 self.assertEqual(response.headers["Referrer-Policy"],"no-referrer")
             with urllib.request.urlopen(base+"/api/config",timeout=2) as response:
-                self.assertEqual(json.load(response),{"public_url":"https://poker.example.org"})
+                self.assertEqual(json.load(response),{"public_url":"https://poker.example.org","retry_receipts":True})
         finally:
             server.shutdown()
             server.server_close()
