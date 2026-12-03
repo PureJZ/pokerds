@@ -33,6 +33,8 @@ header{background:linear-gradient(120deg,#1a2b22,#101715)}header b{color:var(--a
 <script>
 const $=id=>document.getElementById(id);
 const variants={holdem:"Texas Hold'em",omaha:"Omaha",pineapple:"Crazy Pineapple","early-pineapple":"Pineapple",shortdeck:"Short Deck",competition:"Discard & Reveal",doubleboard:"Double Board",custom:"Custom"};
+let quorumMode=false;
+function commandID(){return Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16).padStart(8,"0")).join("")}
 let clockOffset=0,replayFrames=[],replayIndex=0;
 function updateClock(){const deadline=state?.turn_deadline,seconds=state?.rules?.turn_seconds||0;$("clock").classList.toggle("hidden",!deadline||!seconds);if(!deadline||!seconds)return;const left=Math.max(0,deadline-Date.now()/1000-clockOffset);$("clockText").textContent=Math.ceil(left)+"s remaining";$("clockFill").style.width=Math.min(100,left/seconds*100)+"%";$("clockFill").style.background=left<5?"#e88f79":"#9ee6ae"}
 function showReplay(){const f=replayFrames[replayIndex];if(!f)return;$("replayLabel").textContent=(replayIndex+1)+"/"+replayFrames.length+" · "+f.label+" · "+f.street;cards($("replayBoard"),f.board);cards($("replayBoard2"),f.board2);$("replayPot").textContent="Pot: "+f.pot;$("replayPlayers").replaceChildren(...f.players.map((p,i)=>el("div",p.name+" · "+p.chips+" chips"+(p.folded?" · folded":f.turn===i?" · acting":""))));$("replayPrev").disabled=replayIndex===0;$("replayNext").disabled=replayIndex===replayFrames.length-1}
@@ -48,8 +50,16 @@ async function copyText(value,button){if(!value)return;try{if(navigator.clipboar
 const token=()=>room&&sessionStorage.getItem("seat:"+room);
 function error(message){$("error").textContent=message||""}
 async function api(path,data){
- const res=await fetch("/api/"+path,data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
- const json=await res.json();if(!res.ok)throw Error(json.error||"Request failed");return json;
+ const body=data===undefined?undefined:JSON.stringify(data);
+ const opts=body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body};
+ const retryable=quorumMode&&data!==undefined&&!!data.request_id;
+ for(let n=0;n<(retryable?3:1);n++){
+   try{
+     const res=await fetch("/api/"+path,opts);
+     if(retryable&&[502,503,504].includes(res.status)&&n<2){await new Promise(r=>setTimeout(r,300*(n+1)));continue}
+     const json=await res.json();if(!res.ok)throw Object.assign(Error(json.error||"Request failed"),{status:res.status});return json;
+   }catch(e){if(!retryable||e.status||n===2)throw e;await new Promise(r=>setTimeout(r,300*(n+1)))}
+ }
 }
 function el(tag,text,cls){const node=document.createElement(tag);node.textContent=text||"";if(cls)node.className=cls;return node}
 function cards(node,values,count=values.length){const key=JSON.stringify([values,count]);if(node.dataset.cards===key)return;const previous=node.children.length;node.dataset.cards=key;node.replaceChildren();for(let i=0;i<count;i++){const c=values[i];node.append(el("span",c?(c[0]==="T"?"10":c[0])+({s:"♠",h:"♥",c:"♣",d:"♦"}[c[1]]):"◆","card "+(c?(c[1]==="h"||c[1]==="d"?"red":""):"back")+(i>=previous?" deal-in":"")))}}
@@ -87,11 +97,11 @@ async function refresh(){
 }
 async function mutate(fn){if(busy)return;busy=true;error("");try{await fn()}catch(e){error(e.message)}finally{busy=false;if(state&&room)render(state);refresh()}}
 $("variant").onchange=()=>$("custom").classList.toggle("hidden",$("variant").value!=="custom");
-$("create").onsubmit=e=>{e.preventDefault();mutate(async()=>{const rules={seats:Number($("maxSeats").value),stack:Number($("stack").value),small_blind:Number($("sb").value),big_blind:Number($("bb").value),turn_seconds:Number($("timer").value)};if($("variant").value==="custom")Object.assign(rules,{hole_cards:Number($("holes").value),discard:$("discardRule").value||null,boards:Number($("boards").value),short_deck:$("short").checked,exact_two:$("exact").checked,reveal:$("reveal").checked});const s=await api("tables",{name:$("roomName").value,variant:$("variant").value,rules,password:$("roomPassword").value||null,unlisted:$("unlisted").checked});selectRoom(s.id)})};
-$("join").onsubmit=e=>{e.preventDefault();mutate(async()=>{const r=await api("tables/"+room+"/join",{name:$("playerName").value,password:$("joinPassword").value});sessionStorage.setItem("seat:"+room,r.token);connectStream();render(r.state)})};
+$("create").onsubmit=e=>{e.preventDefault();mutate(async()=>{const rules={seats:Number($("maxSeats").value),stack:Number($("stack").value),small_blind:Number($("sb").value),big_blind:Number($("bb").value),turn_seconds:Number($("timer").value)};if($("variant").value==="custom")Object.assign(rules,{hole_cards:Number($("holes").value),discard:$("discardRule").value||null,boards:Number($("boards").value),short_deck:$("short").checked,exact_two:$("exact").checked,reveal:$("reveal").checked});const s=await api("tables",{name:$("roomName").value,variant:$("variant").value,rules,password:$("roomPassword").value||null,unlisted:$("unlisted").checked,request_id:commandID()});selectRoom(s.id)})};
+$("join").onsubmit=e=>{e.preventDefault();mutate(async()=>{const r=await api("tables/"+room+"/join",{name:$("playerName").value,password:$("joinPassword").value,request_id:commandID()});sessionStorage.setItem("seat:"+room,r.token);connectStream();render(r.state)})};
 $("sitout").onclick=()=>control("sitout");$("rebuy").onclick=()=>control("rebuy");$("leave").onclick=()=>control("leave");$("chatForm").onsubmit=e=>{e.preventDefault();control("chat",$("chatText").value)};
-function control(command,message){mutate(async()=>{const s=await api("tables/"+room+"/control",{token:token(),command,message});if(command==="leave"){sessionStorage.removeItem("seat:"+room);connectStream()}if(command==="chat")$("chatText").value="";render(s)})}
-$("start").onclick=()=>mutate(async()=>render(await api("tables/"+room+"/start",{token:token()})));
+function control(command,message){mutate(async()=>{const s=await api("tables/"+room+"/control",{token:token(),command,message,request_id:commandID()});if(command==="leave"){sessionStorage.removeItem("seat:"+room);connectStream()}if(command==="chat")$("chatText").value="";render(s)})}
+$("start").onclick=()=>mutate(async()=>render(await api("tables/"+room+"/start",{token:token(),request_id:commandID()})));
 document.querySelectorAll("[data-size]").forEach(b=>b.onclick=()=>{if(!state||state.seat===null)return;const me=state.players[state.seat],max=me.chips+me.street_paid,min=state.bet+state.min_raise,owed=Math.max(0,state.bet-me.street_paid);const amount={min:min,half:state.bet+Math.ceil((state.pot+owed)/2),pot:state.bet+state.pot+owed,max:max}[b.dataset.size];$("amount").value=Math.min(max,Math.max(min,amount));$("amount").focus()});
 function act(action,amount){mutate(async()=>{const id=Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16)).join("-");render(await api("tables/"+room+"/action",{token:token(),action,amount,request_id:id,hand:state.hand,turn_serial:state.turn_serial}))})}
 $("allin").onclick=()=>{const me=state.players[state.seat],total=me.chips+me.street_paid;act(total<=state.bet?"call":"raise",total)};
@@ -105,7 +115,7 @@ function navigate(){const id=roomFrom(location.href);if(id!==room){selectRoom(id
 window.addEventListener("popstate",navigate);
 window.addEventListener("hashchange",navigate);
 const initial=roomFrom(location.href);if(initial)selectRoom(initial,"replace");
-api("config").then(c=>{publicURL=c.public_url;showInvite()}).catch(()=>{});
+api("config").then(c=>{publicURL=c.public_url;quorumMode=c.mode==="quorum";showInvite()}).catch(()=>{});
 refresh();setInterval(updateClock,200);setInterval(()=>{if(!room||!streamLive)refresh()},750);
 // A low-rate direct probe detects worker failure even during idle gameplay.
 setInterval(()=>{if(room&&streamLive)refresh()},3000);

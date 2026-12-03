@@ -67,6 +67,34 @@ class QuorumTests(unittest.TestCase):
         self.store.available=True
         self.assertEqual(self.call(self.b,"GET",path)["version"],result["version"])
 
+    def test_receipts_cross_gateway(self):
+        payload={"name":"stable","variant":"holdem","request_id":"create-unique"}
+        first=self.call(self.a,"POST","/api/tables",payload)
+        second=self.call(self.b,"POST","/api/tables",payload)
+        self.assertEqual(first["id"],second["id"])
+        path="/api/tables/"+first["id"]
+        join={"name":"alice","request_id":"join-unique"}
+        a=self.call(self.a,"POST",path+"/join",join)
+        b=self.call(self.b,"POST",path+"/join",join)
+        self.assertEqual(a["token"],b["token"])
+        self.assertEqual(len(b["state"]["players"]),1)
+        with self.assertRaises(APIError):
+            self.b.dispatch("POST",path+"/join",{},dict(join,name="changed"))
+
+    def test_uncertain_commit_receipt(self):
+        room=self.call(self.a,"POST","/api/tables",{"name":"ambiguous","variant":"holdem"})
+        path="/api/tables/"+room["id"]
+        cas=self.store.cas
+        def lost_reply(*args):
+            cas(*args)
+            raise StoreUnavailable("response lost")
+        self.store.cas=lost_reply
+        result=self.call(self.a,"POST",path+"/join",{"name":"a","request_id":"lost-join"})
+        self.store.cas=cas
+        again=self.call(self.b,"POST",path+"/join",{"name":"a","request_id":"lost-join"})
+        self.assertEqual(result["token"],again["token"])
+        self.assertEqual(len(again["state"]["players"]),1)
+
     def test_concurrent_cas_one_commit(self):
         room=self.call(self.a,"POST","/api/tables",{"name":"race","variant":"holdem"})
         ident=room["id"]

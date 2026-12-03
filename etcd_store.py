@@ -21,8 +21,10 @@ class EtcdStore:
         self.prefix=prefix.rstrip("/")+"/"
 
     def call(self,path,data,write=False):
-        # Reads may fail over safely. A failed write response is ambiguous:
-        # never blindly resend a transaction or assume that it did not commit.
+        # The identical CAS transaction may be sent to another endpoint: its
+        # revision predicate prevents a second commit. A false result after an
+        # ambiguous transport failure still requires receipt reconciliation.
+        uncertain=False
         for endpoint in self.endpoints:
             req=urllib.request.Request(endpoint+path,data=json.dumps(data).encode(),
                     headers={"Content-Type":"application/json"})
@@ -30,10 +32,12 @@ class EtcdStore:
                 with urllib.request.urlopen(req,timeout=2) as res:
                     body=json.load(res)
                     if "error" in body:raise StoreUnavailable(body["error"])
+                    if write and uncertain and not body.get("succeeded",False):
+                        raise StoreUnavailable("Previous CAS outcome unknown")
                     return body
             except (OSError,ValueError,StoreUnavailable) as exc:
-                if write:raise StoreUnavailable("etcd transaction outcome unknown") from exc
-        raise StoreUnavailable("No reachable etcd quorum")
+                if write:uncertain=True
+        raise StoreUnavailable("etcd transaction outcome unknown" if write else "No reachable etcd quorum")
 
     def decode(self,item):
         return json.loads(un64(item["value"])),int(item["mod_revision"])
