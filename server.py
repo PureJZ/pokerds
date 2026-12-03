@@ -70,6 +70,15 @@ class Worker:
                 op, ident = parts[2:]
                 if not re.fullmatch(r"[0-9]+-[0-9a-f]{16}", ident):
                     raise APIError(400, "Invalid internal table ID")
+                if op == "compute" and method == "POST":
+                    # Quorum mode: speculative transition; authoritative state lives in etcd.
+                    temp=Worker()
+                    if data.get("snapshot") is not None:
+                        snap=data["snapshot"]
+                        if snap["id"]!=ident: raise APIError(400,"Snapshot ID mismatch")
+                        temp.tables[ident]=Table.restore(snap)
+                    return temp.dispatch("POST","/internal/execute/"+ident,{},{
+                        "action":data.get("action"),"payload":data.get("payload",{})})
                 if op == "replica" and method == "GET":
                     if ident not in self.replicas: raise APIError(404, "Replica missing")
                     return 200, self.replicas[ident].replay()
