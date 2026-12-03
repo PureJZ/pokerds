@@ -4,6 +4,9 @@ import json
 import re
 import threading
 import time
+import os
+import sqlite3
+import hmac
 from collections import Counter
 import urllib.error
 import urllib.parse
@@ -101,17 +104,50 @@ class Worker:
             return 200, table.view(token)
 
 
+class Journal:
+    """Optional single-gateway SQLite commit store, not a distributed consensus log."""
+    def __init__(self, path, workers):
+        # The database contains secret cards and seat credentials.
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        os.chmod(path, 0o600)
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.Lock()
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, workers TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS tables (id TEXT PRIMARY KEY, owner INTEGER, snapshot TEXT)")
+        with self.db:
+            row = self.db.execute("SELECT workers FROM config WHERE id=1").fetchone()
+            if row and json.loads(row[0]) != workers:
+                raise ValueError("Journal requires the same ordered worker configuration")
+            self.db.execute("INSERT OR IGNORE INTO config VALUES (1,?)",(json.dumps(workers),))
+
+    def load(self):
+        return [(ident, owner, json.loads(snap)) for ident,owner,snap in
+                self.db.execute("SELECT id,owner,snapshot FROM tables")]
+
+    def put(self, ident, owner, snapshot):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO tables VALUES (?,?,?)",
+                            (ident,owner,json.dumps(snapshot)))
+
+    def close(self):
+        self.db.close()
+
+
 class Entry:
     def __init__(self, owner, snapshot):
         self.owner, self.snapshot = owner, snapshot
         self.backups = set()
         self.lock = threading.RLock()
         self.needs_restore = False
+        self.changed = threading.Condition(self.lock)
 
 
 class Gateway:
     """Single live coordinator; serializes each table and commits complete snapshots."""
-    def __init__(self, workers, replicas=1, policy="least"):
+    def __init__(self, workers, replicas=1, policy="least", journal=None, admin_token=None):
         self.workers = [w.rstrip("/") for w in workers]
         self.replicas = max(0, min(replicas, len(workers)-1))
         self.policy = policy
@@ -120,6 +156,21 @@ class Gateway:
         self.entries = {}
         self.metrics_lock = threading.Lock()
         self.metrics = Counter()
+        self.admin_token = admin_token
+        self.journal = Journal(journal,self.workers) if journal else None
+        if self.journal:
+            for ident,owner,snap in self.journal.load():
+                entry = Entry(owner,snap)
+                entry.needs_restore = True
+                self.entries[ident] = entry
+
+    def persist(self, ident, owner, snap):
+        if self.journal:
+            try: self.journal.put(ident,owner,snap)
+            except sqlite3.Error as exc: raise APIError(503,"Journal write failed") from exc
+
+    def close(self):
+        if self.journal: self.journal.close()
 
     def count(self, name, amount=1):
         with self.metrics_lock: self.metrics[name] += amount
@@ -198,15 +249,36 @@ class Gateway:
                         self.count("replica_reads")
                 code, _ = self.rpc(i, "POST", "/internal/restore/"+ident, data={"snapshot": snap})
                 if code != 200: continue
+                self.persist(ident,i,snap)
                 entry.owner = i
                 entry.needs_restore = False
                 self.count("recoveries")
                 self.count("recovery_ms_total", round((time.monotonic()-start)*1000))
                 if i != old: self.count("failovers")
                 self.replicate(ident, entry)
+                entry.changed.notify_all()
                 return
             except APIError: pass
         raise APIError(503, "No available worker to recover table")
+
+    def migrate(self, ident, target):
+        entry = self.entries.get(ident)
+        if entry is None: raise APIError(404,"Table not found")
+        if type(target) is not int or not 0 <= target < len(self.workers):
+            raise APIError(400,"Invalid destination worker")
+        with entry.lock:
+            if entry.needs_restore: self.recover(ident,entry)
+            if target == entry.owner: return self.decorate(Table.restore(entry.snapshot).summary(),entry)
+            start = time.monotonic()
+            code,_ = self.rpc(target,"POST","/internal/restore/"+ident,data={"snapshot":entry.snapshot})
+            if code != 200: raise APIError(503,"Destination rejected snapshot")
+            self.persist(ident,target,entry.snapshot)
+            entry.owner = target
+            self.replicate(ident,entry)
+            self.count("migrations")
+            self.count("migration_ms_total",round((time.monotonic()-start)*1000))
+            entry.changed.notify_all()
+            return self.decorate(Table.restore(entry.snapshot).summary(),entry)
 
     def decorate(self, result, entry):
         target = result.get("state", result)
@@ -215,6 +287,11 @@ class Gateway:
         return result
 
     def dispatch(self, method, path, query, data):
+        if method == "POST" and path == "/api/admin/migrate":
+            supplied = data.get("admin_token","")
+            if not self.admin_token or not isinstance(supplied,str) or not hmac.compare_digest(supplied,self.admin_token):
+                raise APIError(403,"Admin migration disabled or unauthorized")
+            return 200,self.migrate(data.get("table"),data.get("worker"))
         if method == "GET" and path == "/api/workers":
             return 200, {"workers": self.health(), "policy": self.policy}
         if method == "GET" and path == "/api/metrics":
@@ -237,6 +314,7 @@ class Gateway:
                                      data={"action":"create", "payload": data})
                 if code >= 300: return code, body
                 entry = Entry(i, body["snapshot"])
+                self.persist(ident,i,entry.snapshot)
                 self.replicate(ident, entry)
                 self.entries[ident] = entry
                 self.count("commits")
@@ -266,9 +344,11 @@ class Gateway:
                     if code >= 300: return code, body
                     # No response is exposed until the gateway has accepted the new snapshot
                     # and attempted backup writes. A timed-out mutation is rolled back on restore.
+                    self.persist(ident,entry.owner,body["snapshot"])
                     entry.snapshot = body["snapshot"]
                     self.replicate(ident, entry)
                     self.count("commits")
+                    entry.changed.notify_all()
                     return code, self.decorate(body["result"], entry)
                 except APIError:
                     entry.needs_restore = True
@@ -282,11 +362,47 @@ class Handler(BaseHTTPRequestHandler):
         # Avoid leaking seat tokens in URLs to access logs.
         pass
 
+    def stream(self, ident, query):
+        app = self.server.app
+        entry = app.entries.get(ident)
+        if entry is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type","text/event-stream")
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Accel-Buffering","no")
+        self.end_headers()
+        last = None
+        try:
+            # Bound each connection; EventSource reconnects automatically.
+            deadline = time.monotonic()+60
+            while time.monotonic()<deadline:
+                with entry.lock:
+                    state = app.decorate(Table.restore(entry.snapshot).view(query.get("token",[None])[0]),entry)
+                    stamp = (state["version"],state["worker"],state["replica_count"])
+                    if stamp != last:
+                        message = "data: "+json.dumps(state)+"\n\n"
+                        last = stamp
+                    else:
+                        message = ": heartbeat\n\n"
+                self.wfile.write(message.encode())
+                self.wfile.flush()
+                with entry.changed:
+                    # The version is checked again on wake; a lost notification costs at most one second.
+                    entry.changed.wait(timeout=1)
+        except (OSError,ConnectionError): pass
+
     def do_GET(self): self.handle_request("GET")
     def do_POST(self): self.handle_request("POST")
 
     def handle_request(self, method):
         parsed = urllib.parse.urlsplit(self.path)
+        if method == "GET" and isinstance(self.server.app, Gateway):
+            stream = re.fullmatch(r"/api/stream/([0-9]+-[0-9a-f]{16})",parsed.path)
+            if stream:
+                self.stream(stream.group(1),urllib.parse.parse_qs(parsed.query))
+                return
         if method == "GET" and parsed.path == "/" and isinstance(self.server.app, Gateway):
             body = Path(__file__).with_name("index.html").read_bytes()
             self.send_response(200)
@@ -326,15 +442,18 @@ def main():
     parser.add_argument("--workers", default="http://127.0.0.1:9001")
     parser.add_argument("--replicas", type=int, default=1)
     parser.add_argument("--policy", choices=["least", "round-robin"], default="least")
+    parser.add_argument("--journal", help="Optional gateway SQLite path (private)")
     args = parser.parse_args()
-    app = Worker() if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy)
+    app = Worker() if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy, args.journal, os.environ.get("POKERDS_ADMIN_TOKEN"))
     port = args.port or (9001 if args.role == "worker" else 8080)
     server = ThreadingHTTPServer((args.host, port), Handler)
     server.app = app
     print(f"{args.role} listening on http://{args.host}:{port}", flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
-    finally: server.server_close()
+    finally:
+        server.server_close()
+        if isinstance(app,Gateway): app.close()
 
 
 if __name__ == "__main__":

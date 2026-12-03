@@ -21,7 +21,7 @@ make run
 
 ## Architecture
 Browser -> HTTP gateway -> one authoritative worker per table.
-The gateway checks worker health when creating tables, assigns tables by least table count or round robin, and tracks the current owner independently of the table ID. Each successful mutation produces a complete private snapshot. The single gateway serializes requests per table, retains the committed snapshot in memory, and synchronously attempts to copy it to another worker before replying. If the primary fails, the gateway restores the last committed snapshot on a healthy worker (preferring a matching backup), then retries the request. Workers serialize mutations with a lock; action IDs deduplicate retries within the current hand. Private hole cards and deck are never included in another player's view before showdown. Polling is used in v1 rather than WebSockets, making baseline measurement straightforward.
+The gateway checks worker health when creating tables, assigns tables by least table count or round robin, and tracks the current owner independently of the table ID. Each successful mutation produces a complete private snapshot. The single gateway serializes requests per table, retains the committed snapshot in memory, and synchronously attempts to copy it to another worker before replying. If the primary fails, the gateway restores the last committed snapshot on a healthy worker (preferring a matching backup), then retries the request. Workers serialize mutations with a lock; action IDs deduplicate retries within the current hand. Private hole cards and deck are never included in another player's view before showdown. Browsers receive committed state via server-sent events (SSE); HTTP POST carries actions. Polling fallback and a low-rate owner health probe remain.
 
 ## Game rules
 Hold'em, Omaha (exactly two hole cards), Crazy Pineapple, Pineapple (discard after preflop betting), Short Deck (flush beats full house; A-6-7-8-9 straight), Double Board (split each contested pot), and Discard & Reveal (three hole cards; discard then expose one after flop betting). Custom rules allow 2–5 hole cards, 1–2 boards, optional discard/reveal, short deck, and exactly-two evaluation. Configurable seats, play-chip stack and blinds, subject to deck capacity. No-limit full raises and short all-in raises; a short raise does not reopen betting for players who already acted (cumulative short-raise reopening not yet modeled). No rebuys, turn timers or tournament rules yet. No real money.
@@ -32,7 +32,19 @@ Hold'em, Omaha (exactly two hole cards), Crazy Pineapple, Pineapple (discard aft
 3. Compare zero versus one worker backup; measure replication bytes, action latency and request-triggered recovery.
 
 ## Limitations
-Worker failures can be recovered while the gateway remains alive. All state is in memory; a gateway crash loses the ownership registry and committed snapshots. No consensus, durable log, independent leader election, or network-partition safety if clients bypass the sole gateway. Backup writes are best effort: when no backup is reachable, play continues with the gateway copy and a degraded-commit counter. Worker RPC is trusted and exposes private snapshots; isolate worker ports. Joins and starts do not have cross-request idempotency keys. Health checks and failover are request-triggered. A failed primary may retain stale in-memory tables; only the gateway routes actions. No proactive rebalancing.
+Worker failures can be recovered while the gateway remains alive. By default state is in memory; optional --journal enables local SQLite recovery after a gateway restart. No consensus, distributed durable log, independent leader election, or network-partition safety if clients bypass the sole gateway. Backup writes are best effort: when no backup is reachable, play continues with the gateway copy and a degraded-commit counter. Worker RPC is trusted and exposes private snapshots; isolate worker ports. Joins and starts do not have cross-request idempotency keys. Health checks and failover are request-triggered. A failed primary may retain stale in-memory tables; only the gateway routes actions. No proactive rebalancing. Manual live migration is supported through the admin endpoint.
 
 ## Replication demo
 Run the three processes above, create and join a table, start a hand, and stop the worker listed in Table info. The next poll or action restores the committed snapshot to an available worker, including deck order and retry history. The table ID stays unchanged. Inspect `curl http://localhost:8080/api/metrics` for recovery counts and replica writes. Use gateway flags `--replicas 0` to disable worker copies (the gateway still retains snapshots), or `--policy round-robin` to change placement.
+
+## Optional persistence and live migration
+
+Start the gateway with `--journal state.sqlite` to durably retain committed snapshots on the gateway's disk. Restart with the same ordered worker list and journal; each table is restored on demand. Run only one gateway per journal. The file contains private cards and credentials; never commit it. Gateway machine/disk loss is not covered.
+
+Set `POKERDS_ADMIN_TOKEN` in the gateway environment to enable manual migration. Use the table ID and destination worker index:
+
+```sh
+curl -X POST http://localhost:8080/api/admin/migrate -H 'Content-Type: application/json' -d '{"admin_token":"YOUR_TOKEN","table":"TABLE_ID","worker":1}'
+```
+
+Migration serializes against table mutations, restores the committed snapshot on the destination and changes the sole gateway's route. The old worker may retain a stale copy. Browser updates use SSE, not WebSockets. For evaluation, keep journal mode constant unless measuring its cost.

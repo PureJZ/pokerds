@@ -25,7 +25,7 @@ main{max-width:1100px;margin:auto;padding:28px 20px}h1,h2,h3{margin:0 0 15px}h1{
 <script>
 const $=id=>document.getElementById(id);
 const variants={holdem:"Texas Hold'em",omaha:"Omaha",pineapple:"Crazy Pineapple","early-pineapple":"Pineapple",shortdeck:"Short Deck",competition:"Discard & Reveal",doubleboard:"Double Board",custom:"Custom"};
-let room=null, state=null, busy=false, polling=false;
+let room=null, state=null, busy=false, polling=false, stream=null, streamLive=false;
 const token=()=>room&&sessionStorage.getItem("seat:"+room);
 function error(message){$("error").textContent=message||""}
 async function api(path,data){
@@ -34,7 +34,8 @@ async function api(path,data){
 }
 function el(tag,text,cls){const node=document.createElement(tag);node.textContent=text||"";if(cls)node.className=cls;return node}
 function cards(node,values,count=values.length){node.replaceChildren();for(let i=0;i<count;i++){const c=values[i];node.append(el("span",c?(c[0]==="T"?"10":c[0])+({s:"♠",h:"♥",c:"♣",d:"♦"}[c[1]]):"◆","card "+(c?(c[1]==="h"||c[1]==="d"?"red":""):"back")))}}
-function selectRoom(id){room=id;state=null;location.hash=id||"";$("lobby").classList.toggle("hidden",!!id);$("game").classList.toggle("hidden",!id);error("");}
+function connectStream(){if(stream)stream.close();stream=null;streamLive=false;if(!room||!window.EventSource)return;const id=room;stream=new EventSource("/api/stream/"+id+"?token="+encodeURIComponent(token()||""));stream.onmessage=e=>{if(room!==id)return;streamLive=true;const s=JSON.parse(e.data);if(!busy&&(!state||s.version>=state.version))render(s)};stream.onerror=()=>{streamLive=false};}
+function selectRoom(id){room=id;state=null;connectStream();location.hash=id||"";$("lobby").classList.toggle("hidden",!!id);$("game").classList.toggle("hidden",!id);error("");}
 function render(s){
  state=s;$("title").textContent=s.name;$("street").textContent=s.street.toUpperCase()+" · HAND "+s.hand;$("pot").textContent="Pot: "+s.pot;
  cards($("board"),s.board);cards($("board2"),s.board2);$("board2").classList.toggle("hidden",s.rules.boards!==2);
@@ -66,7 +67,7 @@ async function refresh(){
 async function mutate(fn){if(busy)return;busy=true;error("");try{await fn()}catch(e){error(e.message)}finally{busy=false;if(state&&room)render(state);refresh()}}
 $("variant").onchange=()=>$("custom").classList.toggle("hidden",$("variant").value!=="custom");
 $("create").onsubmit=e=>{e.preventDefault();mutate(async()=>{const rules={seats:Number($("maxSeats").value),stack:Number($("stack").value),small_blind:Number($("sb").value),big_blind:Number($("bb").value)};if($("variant").value==="custom")Object.assign(rules,{hole_cards:Number($("holes").value),discard:$("discardRule").value||null,boards:Number($("boards").value),short_deck:$("short").checked,exact_two:$("exact").checked,reveal:$("reveal").checked});const s=await api("tables",{name:$("roomName").value,variant:$("variant").value,rules});selectRoom(s.id)})};
-$("join").onsubmit=e=>{e.preventDefault();mutate(async()=>{const r=await api("tables/"+room+"/join",{name:$("playerName").value});sessionStorage.setItem("seat:"+room,r.token);render(r.state)})};
+$("join").onsubmit=e=>{e.preventDefault();mutate(async()=>{const r=await api("tables/"+room+"/join",{name:$("playerName").value});sessionStorage.setItem("seat:"+room,r.token);connectStream();render(r.state)})};
 $("start").onclick=()=>mutate(async()=>render(await api("tables/"+room+"/start",{token:token()})));
 function act(action,amount){mutate(async()=>{const id=Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16)).join("-");render(await api("tables/"+room+"/action",{token:token(),action,amount,request_id:id,hand:state.hand}))})}
 $("allin").onclick=()=>{const me=state.players[state.seat],total=me.chips+me.street_paid;act(total<=state.bet?"call":"raise",total)};
@@ -74,5 +75,7 @@ document.querySelectorAll("[data-act]").forEach(b=>b.onclick=()=>act(b.dataset.a
 $("back").onclick=()=>{selectRoom(null);refresh()};
 $("invite").onclick=async()=>{try{await navigator.clipboard.writeText(location.href);$("invite").textContent="Copied"}catch(e){error("Copy the URL from your address bar.")}};
 window.addEventListener("hashchange",()=>{const id=location.hash.slice(1)||null;if(id!==room){selectRoom(id);refresh()}});
-if(location.hash)selectRoom(location.hash.slice(1));refresh();setInterval(refresh,750);
+if(location.hash)selectRoom(location.hash.slice(1));refresh();setInterval(()=>{if(!room||!streamLive)refresh()},750);
+// A low-rate direct probe detects worker failure even during idle gameplay.
+setInterval(()=>{if(room&&streamLive)refresh()},3000);
 </script></body></html>

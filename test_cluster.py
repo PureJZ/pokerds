@@ -1,6 +1,9 @@
 """Integration tests exercise actual HTTP worker processes (in threads)."""
 import json
 import threading
+import tempfile
+from pathlib import Path
+import urllib.request
 import unittest
 from http.server import ThreadingHTTPServer
 from server import Gateway, Worker, Handler
@@ -69,6 +72,65 @@ class ClusterTests(unittest.TestCase):
         with self.assertRaises(APIError):
             self.g.dispatch("GET","/internal/replica/"+a["id"],{}, {})
         self.assertNotIn("snapshot", a)
+
+    def test_migration_keeps_table_and_private_cards(self):
+        self.g.admin_token = "test"
+        room = self.request("POST","/api/tables",{"name":"migration","variant":"competition"})
+        path = "/api/tables/"+room["id"]
+        tokens = [self.request("POST",path+"/join",{"name":str(i)})["token"] for i in range(2)]
+        self.request("POST",path+"/start",{"token":tokens[0]})
+        before = self.request("GET",path,query={"token":[tokens[0]]})
+        from server import APIError
+        with self.assertRaises(APIError):
+            self.g.dispatch("POST","/api/admin/migrate",{},{"table":room["id"],"worker":1-before["worker"]})
+        self.request("POST","/api/admin/migrate",{"admin_token":"test","table":room["id"],"worker":1-before["worker"]})
+        after = self.request("GET",path,query={"token":[tokens[0]]})
+        self.assertNotEqual(before["worker"],after["worker"])
+        for field in ("players","board","pot","turn","version","hand","id"):
+            self.assertEqual(before[field],after[field])
+        self.assertEqual(self.g.metrics["migrations"],1)
+
+    def test_gateway_restart_with_journal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = str(Path(temp)/"state.sqlite")
+            self.g = Gateway(self.g.workers,journal=db)
+            room = self.request("POST","/api/tables",{"name":"durable","variant":"holdem"})
+            path = "/api/tables/"+room["id"]
+            tokens = [self.request("POST",path+"/join",{"name":str(i)})["token"] for i in range(2)]
+            self.request("POST",path+"/start",{"token":tokens[0]})
+            before = self.request("GET",path,query={"token":[tokens[0]]})
+            urls = self.g.workers[:]
+            self.g.close()
+            self.stop(before["worker"])
+            self.g = Gateway(urls,journal=db)
+            try:
+                after = self.request("GET",path,query={"token":[tokens[0]]})
+                for field in ("players","board","pot","turn","version","hand"):
+                    self.assertEqual(before[field],after[field])
+                self.assertNotEqual(before["worker"],after["worker"])
+            finally: self.g.close()
+
+    def test_sse_only_sends_seat_view(self):
+        room = self.request("POST","/api/tables",{"name":"stream","variant":"holdem"})
+        path = "/api/tables/"+room["id"]
+        tokens = [self.request("POST",path+"/join",{"name":str(i)})["token"] for i in range(2)]
+        self.request("POST",path+"/start",{"token":tokens[0]})
+        gateway = ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        gateway.app = self.g
+        th = threading.Thread(target=gateway.serve_forever,daemon=True)
+        th.start()
+        try:
+            url = "http://127.0.0.1:"+str(gateway.server_port)+"/api/stream/"+room["id"]+"?token="+tokens[0]
+            with urllib.request.urlopen(url,timeout=3) as response:
+                self.assertEqual(response.headers.get("Content-Type"),"text/event-stream")
+                event = json.loads(response.readline().decode().removeprefix("data: "))
+                self.assertEqual(len(event["players"][0]["hole"]),2)
+                self.assertEqual(event["players"][1]["hole"],[])
+                self.assertNotIn("snapshot",event)
+        finally:
+            gateway.shutdown()
+            gateway.server_close()
+            th.join()
 
     def test_uncertain_mutation_rolls_back_before_retry(self):
         from server import APIError
