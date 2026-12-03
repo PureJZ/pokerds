@@ -89,3 +89,13 @@ Set POKERDS_ADMIN_TOKEN to a strong secret on the gateway and visit /admin. The 
 ## Network fault injection
 
 `python3 -m unittest test_network -v` runs actual HTTP worker traffic through controllable proxies. It injects a gateway-to-primary partition, duplicated action RPC, dropped post-execution response, and delayed backup update. Tests check chip conservation, monotonic version, duplicate suppression and stable ownership after a healed old worker. This does **not** establish split-brain safety across multiple gateways, which are not supported yet.
+
+## Distributed bot elimination tournament (experimental)
+
+Start a gateway with POKERDS_ADMIN_TOKEN set. Run the workload client with the same token in its environment:
+
+```sh
+python3 tournament.py --players 24 --table-size 6 --stack 200 --rounds 30
+```
+
+The runner schedules concurrent tables, waits for all hands at a round barrier, verifies total chip conservation, removes busted players, redistributes surviving players and increases blinds every three rounds. It writes actual results to tournament_results.json. Each round uses fresh unlisted seeded tables; old tables remain historical game objects and are not part of the active tournament roster. This is a bot-only, single-process coordinator experiment, not a durable tournament service or atomic cross-table transfer protocol. If the round limit is reached before elimination completes, no winner is declared. Restart the cluster between experiments.

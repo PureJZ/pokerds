@@ -114,8 +114,23 @@ class Worker:
                         raise APIError(400, "Table name must contain 1–64 characters")
                     if ident in self.tables:
                         raise APIError(409, "Table ID exists")
-                    with self.lock: self.tables[ident] = Table(ident, name.strip(), data.get("variant"), data.get("rules"), data.get("password"), data.get("unlisted",False))
-                    return 201, self.tables[ident].summary()
+                    table=Table(ident,name.strip(),data.get("variant"),data.get("rules"),data.get("password"),data.get("unlisted",False))
+                    seed=data.get("_tournament_seed")
+                    tokens=[]
+                    if seed is not None:
+                        if not isinstance(seed,list) or not 2<=len(seed)<=table.rules["seats"]:
+                            raise APIError(400,"Invalid tournament roster")
+                        names=set()
+                        for player in seed:
+                            if not isinstance(player,dict) or not isinstance(player.get("name"),str) or not 1<=len(player["name"])<=32 or player["name"] in names or type(player.get("chips")) is not int or not 1<=player["chips"]<=100000000:
+                                raise APIError(400,"Invalid tournament player")
+                            names.add(player["name"])
+                            tokens.append(table.join(player["name"],data.get("password")))
+                            table.players[-1]["chips"]=player["chips"]
+                    with self.lock: self.tables[ident]=table
+                    summary=table.summary()
+                    if seed is not None: summary["tokens"]=tokens
+                    return 201,summary
             match = TABLE_PATH.fullmatch(path)
             if not match:
                 raise APIError(404, "Unknown route")
@@ -456,11 +471,32 @@ class Gateway:
                       replication_target=self.replicas)
         return result
 
+    def create_table(self,data):
+        with self.schedule_lock:
+            available = [w for w in self.health() if w["online"]]
+            if not available: raise APIError(503, "No game workers available")
+            i = self.place(available)
+            ident = f"{i}-{token_hex(8)}"
+            code, body = self.rpc(i, "POST", "/internal/execute/"+ident,
+                                 data={"action":"create", "payload": data})
+            if code >= 300: return code, body
+            entry = Entry(i, body["snapshot"])
+            self.persist(ident,i,entry.snapshot)
+            self.replicate(ident, entry)
+            self.entries[ident] = entry
+            self.count("commits")
+            return code, self.decorate(body["result"], entry)
+
     def dispatch(self, method, path, query, data):
-        if method == "POST" and path in ("/api/admin/migrate","/api/admin/rebalance","/api/admin/status"):
+        if method == "POST" and path in ("/api/admin/migrate","/api/admin/rebalance","/api/admin/status","/api/admin/tournament-table"):
             supplied = data.get("admin_token","")
             if not self.admin_token or not isinstance(supplied,str) or not hmac.compare_digest(supplied,self.admin_token):
                 raise APIError(403,"Admin migration disabled or unauthorized")
+            if path.endswith("/tournament-table"):
+                seed=data.get("players")
+                if not isinstance(seed,list): raise APIError(400,"Tournament roster required")
+                config={"name":data.get("name"),"variant":"holdem","rules":data.get("rules"),"unlisted":True,"password":token_hex(24),"_tournament_seed":seed}
+                return self.create_table(config)
             if path.endswith("/status"):
                 tables=[]
                 for ident,entry in list(self.entries.items()):
@@ -492,20 +528,8 @@ class Gateway:
                     if not summary["unlisted"]: tables.append(self.decorate(summary,entry))
             return 200, {"tables": tables}
         if method == "POST" and path == "/api/tables":
-            with self.schedule_lock:
-                available = [w for w in self.health() if w["online"]]
-                if not available: raise APIError(503, "No game workers available")
-                i = self.place(available)
-                ident = f"{i}-{token_hex(8)}"
-                code, body = self.rpc(i, "POST", "/internal/execute/"+ident,
-                                     data={"action":"create", "payload": data})
-                if code >= 300: return code, body
-                entry = Entry(i, body["snapshot"])
-                self.persist(ident,i,entry.snapshot)
-                self.replicate(ident, entry)
-                self.entries[ident] = entry
-                self.count("commits")
-                return code, self.decorate(body["result"], entry)
+            if "_tournament_seed" in data: raise APIError(403,"Tournament seeding requires admin access")
+            return self.create_table(data)
         match = TABLE_PATH.fullmatch(path)
         if not match: raise APIError(404, "Unknown route")
         ident, action = match.groups()
