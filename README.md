@@ -48,3 +48,14 @@ curl -X POST http://localhost:8080/api/admin/migrate -H 'Content-Type: applicati
 ```
 
 Migration serializes against table mutations, restores the committed snapshot on the destination and changes the sole gateway's route. The old worker may retain a stale copy. Browser updates use SSE, not WebSockets. For evaluation, keep journal mode constant unless measuring its cost.
+
+## Automated evaluation
+
+```sh
+python3 benchmark.py --tables 40 --hands 10 --concurrency 20 --csv trial.csv
+python3 bot_tournament.py --hands 20 --repeats 2 --csv league.csv
+python3 chaos_benchmark.py --trials 5 --csv chaos.csv
+python3 run_experiments.py --workers 1,2,3 --concurrency 5,10,20 --repeats 3 --out experiments
+```
+
+The experiment runner starts fresh local processes for each trial, writes raw observations to CSV, and generates three SVG graphs. These are **same-host** measurements, useful for development and replication comparisons, not evidence of physical-machine scale-out. See docs/evaluation.md for lab-machine methodology.
