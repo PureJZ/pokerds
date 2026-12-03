@@ -81,3 +81,7 @@ Rooms may be unlisted and optionally password-protected for seating. Passwords a
 ## Turn clocks, replay and automatic rebalancing
 
 Select a turn clock when creating a room (0/off or 5–180 seconds through API). A gateway maintenance thread commits timeout actions, including check if free, fold facing a bet, or first-card discard/reveal. Deadlines and turn serials replicate with the table. Server clocks must be synchronized when using multiple hosts. The gateway can also run adaptive balancing with --rebalance-interval 15 (seconds); default 0 is off. Recent public replay stores at most 24 frames for each of the last 5 hands; it excludes hidden cards and is not a full permanent audit log.
+
+## Cluster administration and worker authentication
+
+Set POKERDS_ADMIN_TOKEN to a strong secret on the gateway and visit /admin. The console reports live worker load, ownership, replication, migration/failover events and timeout counts, and allows controlled migration/rebalancing. Set the same POKERDS_WORKER_KEY on every worker and gateway to require a shared HTTP header for all worker RPCs. This is optional for local tests; use it on trusted remote deployments and never expose worker ports. It is not encryption. Use an authorized HTTPS reverse proxy for browser access, keep secrets out of Git, and do not expose this prototype publicly without rate limits and further review. Admin tokens are held in console memory and sent in POST bodies, not URL query strings.

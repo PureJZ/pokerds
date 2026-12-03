@@ -213,14 +213,16 @@ class Table:
         self.capture_frame("deal")
         self.archive_if_finished()
 
-    def act(self, token, action, amount=None, request_id=None, hand=None, timed_out=False):
+    def act(self, token, action, amount=None, request_id=None, hand=None, timed_out=False, turn_serial=None):
         i = self.seat(token)
         if i is None: raise ValueError("Invalid seat")
         if not isinstance(request_id, str) or not request_id or len(request_id)>100:
             raise ValueError("Request ID required")
+        if request_id.startswith("timeout-") and not timed_out: raise ValueError("Reserved request ID")
         if hand != self.hand: raise ValueError("Stale hand")
         key = (i, request_id)
         if key in self.seen: return
+        if turn_serial is not None and turn_serial != self.turn_serial: raise ValueError("Stale turn")
         if i != self.turn or self.street in ("waiting", "finished"): raise ValueError("Not your turn")
         p = self.players[i]
         if self.street == "discard":

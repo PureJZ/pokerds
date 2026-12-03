@@ -43,12 +43,13 @@ class APIError(Exception):
 
 
 class Worker:
-    def __init__(self, lock_scope="table"):
+    def __init__(self, lock_scope="table", shared_secret=None):
         self.tables = {}
         self.replicas = {}
         self.lock = threading.RLock()
         self.table_locks = {}
         self.lock_scope = lock_scope
+        self.shared_secret = shared_secret
 
     def dispatch(self, method, path, query, data):
         match = TABLE_PATH.fullmatch(path)
@@ -139,7 +140,7 @@ class Worker:
                 table.player_control(token,data.get("command"),data.get("message"))
             elif action == "action":
                 table.act(token, data.get("action"), data.get("amount"),
-                          data.get("request_id"), data.get("hand"))
+                          data.get("request_id"), data.get("hand"), turn_serial=data.get("turn_serial"))
             else:
                 raise APIError(404, "Unknown action")
             return 200, table.view(token)
@@ -192,7 +193,7 @@ class Entry:
 
 class Gateway:
     """Single live coordinator; serializes each table and commits complete snapshots."""
-    def __init__(self, workers, replicas=1, policy="least", journal=None, admin_token=None, replication="delta", checkpoint_every=16, public_url=None):
+    def __init__(self, workers, replicas=1, policy="least", journal=None, admin_token=None, replication="delta", checkpoint_every=16, public_url=None, shared_secret=None):
         self.workers = [w.rstrip("/") for w in workers]
         self.replicas = max(0, min(replicas, len(workers)-1))
         self.policy = policy
@@ -201,6 +202,7 @@ class Gateway:
         self.replication = replication
         self.checkpoint_every = checkpoint_every
         self.public_url = public_origin(public_url)
+        self.shared_secret = shared_secret
         self.next_worker = 0
         self.schedule_lock = threading.Lock()
         self.entries = {}
@@ -289,8 +291,9 @@ class Gateway:
         url = self.workers[i]+path
         if query: url += "?" + urllib.parse.urlencode(query, doseq=True)
         body = json.dumps(data).encode() if method == "POST" else None
-        req = urllib.request.Request(url, data=body, method=method,
-                                     headers={"Content-Type": "application/json"})
+        headers={"Content-Type":"application/json"}
+        if self.shared_secret: headers["X-PokerDS-Worker-Key"]=self.shared_secret
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=1) as res:
                 return res.status, json.load(res)
@@ -454,16 +457,26 @@ class Gateway:
         return result
 
     def dispatch(self, method, path, query, data):
-        if method == "POST" and path in ("/api/admin/migrate","/api/admin/rebalance"):
+        if method == "POST" and path in ("/api/admin/migrate","/api/admin/rebalance","/api/admin/status"):
             supplied = data.get("admin_token","")
             if not self.admin_token or not isinstance(supplied,str) or not hmac.compare_digest(supplied,self.admin_token):
                 raise APIError(403,"Admin migration disabled or unauthorized")
+            if path.endswith("/status"):
+                tables=[]
+                for ident,entry in list(self.entries.items()):
+                    with entry.lock:
+                        summary=Table.restore(entry.snapshot).summary()
+                        tables.append(self.decorate(summary,entry))
+                with self.events_lock: events=list(self.events)
+                with self.metrics_lock: metrics=dict(self.metrics)
+                return 200,dict(workers=self.health(),tables=tables,events=events,metrics=metrics,policy=self.policy,replication=self.replication)
             if path.endswith("/rebalance"): return 200,self.rebalance()
             return 200,self.migrate(data.get("table"),data.get("worker"))
         if method == "GET" and path == "/api/config":
             return 200, {"public_url": self.public_url}
         if method == "GET" and path == "/api/events":
-            with self.events_lock: return 200,{"events":list(self.events)}
+            with self.events_lock:
+                return 200,{"events":[e for e in self.events if not self.entries.get(e["table"]) or not self.entries[e["table"]].snapshot.get("unlisted",False)]}
         if method == "GET" and path == "/api/workers":
             return 200, {"workers": self.health(), "policy": self.policy}
         if method == "GET" and path == "/api/metrics":
@@ -576,13 +589,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_request(self, method):
         parsed = urllib.parse.urlsplit(self.path)
+        if isinstance(self.server.app,Worker) and self.server.app.shared_secret:
+            if not hmac.compare_digest(self.headers.get("X-PokerDS-Worker-Key",""),self.server.app.shared_secret):
+                self.send_error(403,"Worker authentication required")
+                return
         if method == "GET" and isinstance(self.server.app, Gateway):
             stream = re.fullmatch(r"/api/stream/([0-9]+-[0-9a-f]{16})",parsed.path)
             if stream:
                 self.stream(stream.group(1),urllib.parse.parse_qs(parsed.query))
                 return
-        if method == "GET" and isinstance(self.server.app, Gateway) and (parsed.path == "/" or re.fullmatch(r"/table/[0-9]+-[0-9a-f]{16}/?", parsed.path)):
-            body = Path(__file__).with_name("index.html").read_bytes()
+        if method == "GET" and isinstance(self.server.app, Gateway) and (parsed.path in ("/","/admin") or re.fullmatch(r"/table/[0-9]+-[0-9a-f]{16}/?", parsed.path)):
+            body = Path(__file__).with_name("admin.html" if parsed.path=="/admin" else "index.html").read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -631,7 +648,7 @@ def main():
     parser.add_argument("--rebalance-interval", type=float, default=0, help="Automatic load balancing interval in seconds; 0 disables")
     args = parser.parse_args()
     if args.rebalance_interval<0: parser.error("nonnegative rebalance interval required")
-    app = Worker(args.lock_scope) if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy, args.journal, os.environ.get("POKERDS_ADMIN_TOKEN"), args.replication, args.checkpoint_every, args.public_url)
+    app = Worker(args.lock_scope,os.environ.get("POKERDS_WORKER_KEY")) if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy, args.journal, os.environ.get("POKERDS_ADMIN_TOKEN"), args.replication, args.checkpoint_every, args.public_url, os.environ.get("POKERDS_WORKER_KEY"))
     if isinstance(app,Gateway): app.start_maintenance(args.rebalance_interval)
     port = args.port or (9001 if args.role == "worker" else 8080)
     server = ThreadingHTTPServer((args.host, port), Handler)
