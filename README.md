@@ -1,6 +1,6 @@
 # PokerDS
 
-Play-money distributed poker for Williams CS 339. Milestone 1: browser lobby, authoritative table workers, multiple variants and a multi-worker gateway. No money, payments or accounts.
+Play-money distributed poker for Williams CS 339. Milestone 2: browser lobby, authoritative table workers, multiple variants, replication and request-triggered worker recovery. No money, payments or accounts.
 
 ## Run (Python 3.10+; no dependencies)
 In three terminals:
@@ -21,7 +21,7 @@ make run
 
 ## Architecture
 Browser -> HTTP gateway -> one authoritative worker per table.
-The gateway checks worker health when creating tables, uses least table count for assignment, and routes all subsequent actions for a table to its owner. Workers serialize mutations with a lock; action IDs deduplicate retries within the current hand. Private hole cards and deck are never included in another player's view before showdown. Polling is used in v1 rather than WebSockets, making baseline measurement straightforward.
+The gateway checks worker health when creating tables, assigns tables by least table count or round robin, and tracks the current owner independently of the table ID. Each successful mutation produces a complete private snapshot. The single gateway serializes requests per table, retains the committed snapshot in memory, and synchronously attempts to copy it to another worker before replying. If the primary fails, the gateway restores the last committed snapshot on a healthy worker (preferring a matching backup), then retries the request. Workers serialize mutations with a lock; action IDs deduplicate retries within the current hand. Private hole cards and deck are never included in another player's view before showdown. Polling is used in v1 rather than WebSockets, making baseline measurement straightforward.
 
 ## Game rules
 Hold'em, Omaha (exactly two hole cards), and Crazy Pineapple (discard after flop betting). 2–6 seats, fixed 5/10 blinds, 1,000 play chips, standard hand rankings. No-limit full raises, short all-in calls and side pots. Short all-in raises below the minimum are intentionally not supported in this milestone; no rebuys, timers, seating changes during a hand, or tournament rules. Players who bust sit out. No real money.
@@ -29,7 +29,10 @@ Hold'em, Omaha (exactly two hole cards), and Crazy Pineapple (discard after flop
 ## Evaluation roadmap
 1. Single vs multiple workers: sustainable actions/sec and p95 action latency.
 2. Compare least-table-count with round robin under heterogeneous load.
-3. Replicate table events and snapshots, fence failed owners, replay committed events and measure recovery downtime and lost committed actions.
+3. Compare zero versus one worker backup; measure replication bytes, action latency and request-triggered recovery.
 
 ## Limitations
-This is an in-memory prototype: a crashed worker loses its tables; the gateway does not pretend to recover them. No consensus, migration, persistence, bot tournament or replicated state yet. Worker health checks are request-time probes, not a failure detector. Next milestones: workload generator, metrics, replication and failover.
+Worker failures can be recovered while the gateway remains alive. All state is in memory; a gateway crash loses the ownership registry and committed snapshots. No consensus, durable log, independent leader election, or network-partition safety if clients bypass the sole gateway. Backup writes are best effort: when no backup is reachable, play continues with the gateway copy and a degraded-commit counter. Worker RPC is trusted and exposes private snapshots; isolate worker ports. Joins and starts do not have cross-request idempotency keys. Health checks and failover are request-triggered. A failed primary may retain stale in-memory tables; only the gateway routes actions. No proactive rebalancing.
+
+## Replication demo
+Run the three processes above, create and join a table, start a hand, and stop the worker listed in Table info. The next poll or action restores the committed snapshot to an available worker, including deck order and retry history. The table ID stays unchanged. Inspect `curl http://localhost:8080/api/metrics` for recovery counts and replica writes. Use gateway flags `--replicas 0` to disable worker copies (the gateway still retains snapshots), or `--policy round-robin` to change placement.

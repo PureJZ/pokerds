@@ -1,5 +1,6 @@
 """Authoritative, transport-independent poker state machine."""
 from collections import Counter
+from copy import deepcopy
 from itertools import combinations
 from secrets import token_urlsafe, SystemRandom
 
@@ -201,6 +202,22 @@ class Table:
         self.result = [{"name":self.players[i]["name"],"amount":v} for i,v in awards.items()]
         self.street, self.turn = "finished", None
         self.pending.clear()
+
+    def snapshot(self):
+        """Internal only: includes secret cards, seat tokens and retry history."""
+        data = deepcopy(self.__dict__)
+        data["pending"] = sorted(self.pending)
+        data["seen"] = sorted([list(key) for key in self.seen])
+        return data
+
+    @classmethod
+    def restore(cls, snapshot):
+        data = deepcopy(snapshot)
+        table = cls(data["id"], data["name"], data["variant"])
+        data["pending"] = set(data["pending"])
+        data["seen"] = {tuple(key) for key in data["seen"]}
+        table.__dict__.update(data)
+        return table
 
     def summary(self):
         return dict(id=self.id, name=self.name, variant=self.variant, seats=len(self.players), street=self.street)
