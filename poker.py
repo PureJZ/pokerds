@@ -4,6 +4,7 @@ from copy import deepcopy
 from itertools import combinations
 from secrets import token_urlsafe, SystemRandom, token_hex, compare_digest
 from hashlib import pbkdf2_hmac
+import time
 
 VARIANTS = {"holdem": 2, "omaha": 4, "pineapple": 3, "early-pineapple": 3,
             "shortdeck": 2, "competition": 3, "doubleboard": 2, "custom": 2}
@@ -23,9 +24,9 @@ def rules_for(variant, options=None):
     if not isinstance(options, dict): raise ValueError("Rules must be an object")
     rules = dict(hole_cards=VARIANTS[variant], discard=None, reveal=False,
                  short_deck=False, exact_two=False, boards=1, seats=6,
-                 stack=1000, small_blind=5, big_blind=10)
+                 stack=1000, small_blind=5, big_blind=10, turn_seconds=0)
     rules.update(PRESETS.get(variant, {}))
-    allowed = {"seats","stack","small_blind","big_blind"}
+    allowed = {"seats","stack","small_blind","big_blind","turn_seconds"}
     if variant == "custom": allowed |= {"hole_cards","discard","reveal","short_deck","exact_two","boards"}
     if set(options)-allowed: raise ValueError("Unsupported option for variant")
     rules.update(options)
@@ -34,6 +35,8 @@ def rules_for(variant, options=None):
                            ("big_blind",2,200000)]:
         if type(rules[key]) is not int or not low <= rules[key] <= high:
             raise ValueError("Invalid "+key)
+    if type(rules["turn_seconds"]) is not int or not (rules["turn_seconds"]==0 or 5<=rules["turn_seconds"]<=180):
+        raise ValueError("Turn timer must be off or 5–180 seconds")
     if not rules["small_blind"] < rules["big_blind"] <= rules["stack"]:
         raise ValueError("Require small blind < big blind <= stack")
     if rules["discard"] not in (None,"preflop","flop"):
@@ -92,6 +95,9 @@ class Table:
         self.password_hash = self.hash_password(password) if password else None
         self.chat = []
         self.hand_archive = []
+        self.turn_deadline = None
+        self.turn_serial = 0
+        self.replay = []
         self.board2 = []
         self.resume_street = None
         self.history = []
@@ -202,9 +208,12 @@ class Table:
         self.bet = self.min_raise = self.rules["big_blind"]
         self.pending = self.can_bet()
         self.progress(bb)
+        self.replay = []
+        self.reset_clock()
+        self.capture_frame("deal")
         self.archive_if_finished()
 
-    def act(self, token, action, amount=None, request_id=None, hand=None):
+    def act(self, token, action, amount=None, request_id=None, hand=None, timed_out=False):
         i = self.seat(token)
         if i is None: raise ValueError("Invalid seat")
         if not isinstance(request_id, str) or not request_id or len(request_id)>100:
@@ -262,9 +271,11 @@ class Table:
             else: raise ValueError("Unknown action")
             self.acted.add(i)
             self.progress(i)
-        self.history.append(dict(seat=i, action=action, amount=amount if action=="raise" else None))
+        self.history.append(dict(seat=i, action=action, amount=amount if action=="raise" else None, timed_out=timed_out))
         self.seen.add(key)
         self.version += 1
+        self.reset_clock()
+        self.capture_frame(("timeout: " if timed_out else "")+action)
         self.archive_if_finished()
 
     def progress(self, after):
@@ -332,11 +343,34 @@ class Table:
         self.street, self.turn = "finished", None
         self.pending.clear()
 
+    def reset_clock(self):
+        self.turn_serial += 1
+        seconds = self.rules.get("turn_seconds",0)
+        self.turn_deadline = time.time()+seconds if seconds and self.turn is not None else None
+
+    def expire(self, serial):
+        if self.turn_deadline is None or time.time()<self.turn_deadline or serial!=self.turn_serial:
+            return False
+        i=self.turn
+        if i is None: return False
+        p=self.players[i]
+        action=self.street if self.street in ("discard","reveal") else ("check" if p["street_paid"]>=self.bet else "fold")
+        self.act(p["token"],action,0,"timeout-"+str(serial),self.hand,timed_out=True)
+        return True
+
+    def capture_frame(self, label):
+        # Public frames never contain private cards or seat credentials.
+        self.replay.append(dict(label=label,street=self.street,board=self.board[:],board2=self.board2[:],
+            pot=sum(p["paid"] for p in self.players) if self.street!="finished" else 0,
+            turn=self.turn,players=[dict(name=p["name"],chips=p["chips"],folded=p["folded"],
+            exposed=p.get("exposed",[])[:]) for p in self.players]))
+        self.replay=self.replay[-24:]
+
     def archive_if_finished(self):
         if self.street != "finished": return
         self.hand_archive.append(dict(hand=self.hand,board=self.board[:],board2=self.board2[:],
-            awards=deepcopy(self.result),actions=[dict(name=self.players[a["seat"]]["name"],action=a["action"],amount=a["amount"]) for a in self.history]))
-        self.hand_archive=self.hand_archive[-10:]
+            awards=deepcopy(self.result),frames=deepcopy(self.replay),actions=[dict(name=self.players[a["seat"]]["name"],action=a["action"],amount=a["amount"]) for a in self.history]))
+        self.hand_archive=self.hand_archive[-5:]
 
     def snapshot(self):
         """Internal only: includes secret cards, seat tokens and retry history."""
@@ -354,6 +388,7 @@ class Table:
         data["acted"] = set(data.get("acted",[]))
         data["seen"] = {tuple(key) for key in data["seen"]}
         table.__dict__.update(data)
+        table.rules.setdefault("turn_seconds",0)
         for player in table.players: player.setdefault("sitting_out",False)
         return table
 
@@ -370,6 +405,6 @@ class Table:
                                 folded=p["folded"],sitting_out=p.get("sitting_out",False),hole=p["hole"][:] if visible else [],
                                 card_count=len(p["hole"]),street_paid=p["street_paid"],exposed=p.get("exposed",[])[:]))
         return dict(**self.summary(),players=players,seat=seat,board=self.board[:],board2=self.board2[:],button=self.button,
-                    turn=self.turn,hand=self.hand,version=self.version,bet=self.bet,min_raise=self.min_raise,
+                    turn=self.turn,turn_deadline=self.turn_deadline,turn_serial=self.turn_serial,server_time=time.time(),hand=self.hand,version=self.version,bet=self.bet,min_raise=self.min_raise,
                     pot=sum(p["paid"] for p in self.players) if self.street!="finished" else 0,
                     result=self.result[:],history=self.history[-20:],chat=deepcopy(self.chat),hand_archive=deepcopy(self.hand_archive),can_raise=seat is not None and seat not in self.acted and len(self.can_bet()-{seat})>0)

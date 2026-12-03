@@ -88,10 +88,15 @@ class Worker:
                     return 200, {"version": snap["version"], "digest":digest(snap)}
                 if op == "execute" and method == "POST":
                     action = data.get("action")
-                    if action not in ("create", "join", "start", "action", "control"):
+                    if action not in ("create", "join", "start", "action", "control", "timeout"):
                         raise APIError(400, "Invalid mutation")
                     payload = data["payload"]
                     route = "/api/tables" if action == "create" else "/api/tables/"+ident+"/"+action
+                    if action == "timeout":
+                        if ident not in self.tables: raise APIError(404,"Table missing")
+                        t=self.tables[ident]
+                        t.expire(payload.get("serial"))
+                        return 200, {"result":t.view(), "snapshot":t.snapshot()}
                     if action == "create": payload = dict(payload, id=ident)
                     code, result = self.dispatch("POST", route, {}, payload)
                     return code, {"result": result, "snapshot": self.tables[ident].snapshot()}
@@ -204,6 +209,8 @@ class Gateway:
         self.admin_token = admin_token
         self.events = []
         self.events_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.maintenance_thread = None
         self.journal = Journal(journal,self.workers) if journal else None
         if self.journal:
             for ident,owner,snap in self.journal.load():
@@ -230,7 +237,50 @@ class Gateway:
             except sqlite3.Error as exc: raise APIError(503,"Journal write failed") from exc
 
     def close(self):
+        self.stop_event.set()
+        if self.maintenance_thread: self.maintenance_thread.join()
         if self.journal: self.journal.close()
+
+    def expire_turn(self, ident, entry):
+        with entry.lock:
+            deadline=entry.snapshot.get("turn_deadline")
+            if deadline is None or deadline>time.time(): return False
+            if entry.needs_restore: self.recover(ident,entry)
+            try:
+                code,body=self.rpc(entry.owner,"POST","/internal/execute/"+ident,
+                    data={"action":"timeout","payload":{"serial":entry.snapshot["turn_serial"]}})
+                if code!=200: raise APIError(503,"Timeout mutation failed")
+                previous=entry.snapshot
+                if body["snapshot"]==previous: return False
+                self.persist(ident,entry.owner,body["snapshot"])
+                entry.snapshot=body["snapshot"]
+                self.replicate(ident,entry,previous)
+                self.count("timeouts")
+                self.count("commits")
+                entry.changed.notify_all()
+                return True
+            except APIError:
+                entry.needs_restore=True
+                raise
+
+    def maintenance(self, rebalance_interval=0):
+        next_balance=time.monotonic()+rebalance_interval
+        while not self.stop_event.wait(.5):
+            for ident,entry in list(self.entries.items()):
+                if self.stop_event.is_set(): return
+                if entry.snapshot.get("turn_deadline") is not None and entry.snapshot["turn_deadline"]<=time.time():
+                    if not entry.lock.acquire(blocking=False): continue
+                    try: self.expire_turn(ident,entry)
+                    except APIError: self.count("timeout_errors")
+                    finally: entry.lock.release()
+            if rebalance_interval and time.monotonic()>=next_balance:
+                try: self.rebalance()
+                except APIError: self.count("rebalance_errors")
+                next_balance=time.monotonic()+rebalance_interval
+
+    def start_maintenance(self, interval=0):
+        self.maintenance_thread=threading.Thread(target=self.maintenance,args=(interval,),daemon=True)
+        self.maintenance_thread.start()
 
     def count(self, name, amount=1):
         with self.metrics_lock: self.metrics[name] += amount
@@ -452,6 +502,7 @@ class Gateway:
             raise APIError(405, "Method not allowed")
         with entry.lock:
             if entry.needs_restore: self.recover(ident, entry)
+            self.expire_turn(ident,entry)
             for attempt in range(2):
                 try:
                     if method == "GET":
@@ -577,8 +628,11 @@ def main():
     parser.add_argument("--replication", choices=["snapshot","delta"], default="delta")
     parser.add_argument("--checkpoint-every", type=int, default=16)
     parser.add_argument("--public-url", default=os.environ.get("POKERDS_PUBLIC_URL"), help="Canonical browser-facing origin for invitations")
+    parser.add_argument("--rebalance-interval", type=float, default=0, help="Automatic load balancing interval in seconds; 0 disables")
     args = parser.parse_args()
+    if args.rebalance_interval<0: parser.error("nonnegative rebalance interval required")
     app = Worker(args.lock_scope) if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy, args.journal, os.environ.get("POKERDS_ADMIN_TOKEN"), args.replication, args.checkpoint_every, args.public_url)
+    if isinstance(app,Gateway): app.start_maintenance(args.rebalance_interval)
     port = args.port or (9001 if args.role == "worker" else 8080)
     server = ThreadingHTTPServer((args.host, port), Handler)
     server.app = app

@@ -77,3 +77,7 @@ For SSH forwarding, every player can independently run `ssh -N -L 8080:localhost
 ## Player experience
 
 Rooms may be unlisted and optionally password-protected for seating. Passwords are salted PBKDF2 hashes in private snapshots; passwords and hashes are not returned by public views. Anyone who knows the room ID can still spectate public game state, including chat; this is **not** confidential spectator access. Share passwords separately. Seated players can chat, sit out the next hand, rebuy when busted between hands, and leave between hands. Recent public hand history excludes unrevealed cards. The controls are replicated like poker actions; chat, sit-out and rebuy requests are not independently retry-deduplicated. No real money.
+
+## Turn clocks, replay and automatic rebalancing
+
+Select a turn clock when creating a room (0/off or 5–180 seconds through API). A gateway maintenance thread commits timeout actions, including check if free, fold facing a bet, or first-card discard/reveal. Deadlines and turn serials replicate with the table. Server clocks must be synchronized when using multiple hosts. The gateway can also run adaptive balancing with --rebalance-interval 15 (seconds); default 0 is off. Recent public replay stores at most 24 frames for each of the last 5 hands; it excludes hidden cards and is not a full permanent audit log.
