@@ -67,3 +67,9 @@ The baseline is preserved at branch baseline/full-snapshot. Workers now default 
 ## Activity-aware placement and rebalancing
 
 Gateway policies now include random, weighted, and two-choice. Weighted load = table count + exponentially decayed recent mutations (30-second half-life); this is an application-level load proxy, not CPU utilization. The admin endpoint POST /api/admin/rebalance performs at most one improving migration per invocation, with a minimum load gap of 5 and per-table cooldown of 30 seconds. It is not an automatic background scheduler. GET /api/events exposes the last 200 migration/failover records without private card data. All ownership remains centralized at one gateway.
+
+## Clean invite links and remote access
+
+Rooms have stable browser URLs such as `http://localhost:8080/table/0-0123456789abcdef`. Old hash links still work. The lobby accepts a full invite link or room code. The invite never includes the player's seat token. Set the canonical browser-facing origin using `--public-url https://poker.example.org` or the environment variable `POKERDS_PUBLIC_URL` (also works with make run). It must be an origin with no path, query or fragment. This is a configuration setting, not a hosting service or DNS registration. Without it, invitations use the current browser origin, except known ChatGPT preview hosts, which offer room-code sharing instead.
+
+For SSH forwarding, every player can independently run `ssh -N -L 8080:localhost:8080 USER@GATEWAY_HOST` from their computer, then open the same localhost link (same local port, same remote gateway). If players forward different local ports, use the room code from their own PokerDS lobby. For a shared network address, obtain authorization and use a properly configured HTTPS reverse proxy and canonical domain; do not expose the private worker ports or treat this teaching prototype as public-production ready.

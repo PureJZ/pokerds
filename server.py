@@ -19,6 +19,21 @@ from poker import Table, VARIANTS
 from replication import Replica, event, digest
 
 MAX_BODY = 1024 * 1024
+def public_origin(value):
+    if not value: return None
+    try:
+        parsed = urllib.parse.urlsplit(value.strip())
+        if (parsed.scheme not in ("http","https") or not parsed.hostname or
+                parsed.username is not None or parsed.password is not None or
+                parsed.path not in ("","/") or parsed.query or parsed.fragment or
+                any(c.isspace() for c in parsed.netloc)):
+            raise ValueError
+        _ = parsed.port
+    except (ValueError,AttributeError):
+        raise ValueError("Public URL must be an HTTP(S) origin, e.g. https://poker.example.org") from None
+    return parsed.scheme+"://"+parsed.netloc
+
+
 TABLE_PATH = re.compile(r"^/api/tables/([0-9]+-[0-9a-f]{16})(?:/(join|start|action))?$")
 
 
@@ -170,7 +185,7 @@ class Entry:
 
 class Gateway:
     """Single live coordinator; serializes each table and commits complete snapshots."""
-    def __init__(self, workers, replicas=1, policy="least", journal=None, admin_token=None, replication="delta", checkpoint_every=16):
+    def __init__(self, workers, replicas=1, policy="least", journal=None, admin_token=None, replication="delta", checkpoint_every=16, public_url=None):
         self.workers = [w.rstrip("/") for w in workers]
         self.replicas = max(0, min(replicas, len(workers)-1))
         self.policy = policy
@@ -178,6 +193,7 @@ class Gateway:
         if checkpoint_every<1: raise ValueError("Invalid checkpoint interval")
         self.replication = replication
         self.checkpoint_every = checkpoint_every
+        self.public_url = public_origin(public_url)
         self.next_worker = 0
         self.schedule_lock = threading.Lock()
         self.entries = {}
@@ -392,6 +408,8 @@ class Gateway:
                 raise APIError(403,"Admin migration disabled or unauthorized")
             if path.endswith("/rebalance"): return 200,self.rebalance()
             return 200,self.migrate(data.get("table"),data.get("worker"))
+        if method == "GET" and path == "/api/config":
+            return 200, {"public_url": self.public_url}
         if method == "GET" and path == "/api/events":
             with self.events_lock: return 200,{"events":list(self.events)}
         if method == "GET" and path == "/api/workers":
@@ -509,10 +527,13 @@ class Handler(BaseHTTPRequestHandler):
             if stream:
                 self.stream(stream.group(1),urllib.parse.parse_qs(parsed.query))
                 return
-        if method == "GET" and parsed.path == "/" and isinstance(self.server.app, Gateway):
+        if method == "GET" and isinstance(self.server.app, Gateway) and (parsed.path == "/" or re.fullmatch(r"/table/[0-9]+-[0-9a-f]{16}/?", parsed.path)):
             body = Path(__file__).with_name("index.html").read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -552,8 +573,9 @@ def main():
     parser.add_argument("--lock-scope", choices=["global","table"], default="table")
     parser.add_argument("--replication", choices=["snapshot","delta"], default="delta")
     parser.add_argument("--checkpoint-every", type=int, default=16)
+    parser.add_argument("--public-url", default=os.environ.get("POKERDS_PUBLIC_URL"), help="Canonical browser-facing origin for invitations")
     args = parser.parse_args()
-    app = Worker(args.lock_scope) if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy, args.journal, os.environ.get("POKERDS_ADMIN_TOKEN"), args.replication, args.checkpoint_every)
+    app = Worker(args.lock_scope) if args.role == "worker" else Gateway(args.workers.split(","), args.replicas, args.policy, args.journal, os.environ.get("POKERDS_ADMIN_TOKEN"), args.replication, args.checkpoint_every, args.public_url)
     port = args.port or (9001 if args.role == "worker" else 8080)
     server = ThreadingHTTPServer((args.host, port), Handler)
     server.app = app
