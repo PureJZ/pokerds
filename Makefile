@@ -11,3 +11,7 @@ quorum-down:
 	docker compose down
 quorum-test:
 	python3 quorum_integration.py --url http://127.0.0.1:$${POKERDS_PORT:-8080} --disposable-cluster
+
+.PHONY: cluster
+cluster:
+	python3 launch_cluster.py

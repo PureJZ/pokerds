@@ -126,3 +126,15 @@ The ordinary single-coordinator gateway also stores up to 128 command receipts i
 ### Reproducible benchmark trials
 
 The load generator supports `--warmup-hands`, `--stack` and `--samples raw.csv`. Busted bots rebuy between hands; action latency excludes rebuy and hand-start requests, while wall-clock throughput includes their cost. Trial order is randomized with a recorded seed in the scale runner; game decks still use secure random shuffling, so the seed controls experiment order, not dealt cards. `run_experiments.py --raw-samples` retains per-action observations and writes metadata.json with commit, platform, CPU count and workload parameters. CI executes small end-to-end benchmark, graph-generation and chaos smoke tests. Local process trials must not be represented as multi-host results.
+
+## Launch a multi-worker cluster without Docker
+
+```sh
+make cluster
+# or configure worker count, policy, and durable recovery:
+python3 launch_cluster.py --workers 4 --policy weighted --journal cluster.sqlite
+```
+
+The launcher creates separate loopback processes, sets an ephemeral worker RPC key unless provided, displays process IDs for failure testing, and cleans up children when stopped. It does not respawn killed workers, so deliberate failures remain visible. It enables automatic rebalancing every 15 seconds by default; use --rebalance-interval 0 for fixed-placement experiments. Existing SSH port forwarding works unchanged.
+
+For heterogeneous-load experiments on fresh clusters, use `python3 skew_benchmark.py --tables 12 --hot 3 --hands 4 --hot-multiplier 5 --out skew.csv`. Compare fixed `--policy least`, `weighted`, `two-choice` and `round-robin` configurations, keeping the rebalance interval constant. The script records application activity imbalance (max worker score / mean), before/after assignments and new-room placement. This is not CPU utilization; completed hot workloads can decay while subsequent rooms are created.
