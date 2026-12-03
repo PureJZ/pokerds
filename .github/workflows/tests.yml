@@ -9,3 +9,11 @@ jobs:
         with:
           python-version: '3.11'
       - run: make test
+
+      - name: Smoke-test benchmark and graphs
+        run: |
+          python3 run_experiments.py --workers 1,2 --concurrency 2 --tables 2 --hands 2 --repeats 1 --warmup 1 --raw-samples --out /tmp/pokerds-scale
+          python3 compare_replication.py --workers 2 --concurrency 2 --tables 2 --hands 2 --repeats 1 --out /tmp/pokerds-compare
+          python3 chaos_benchmark.py --trials 1 --csv /tmp/pokerds-chaos.csv
+          test -s /tmp/pokerds-scale/throughput.svg
+          test -s /tmp/pokerds-compare/bytes.svg

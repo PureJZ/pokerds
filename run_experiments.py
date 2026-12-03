@@ -3,6 +3,9 @@ import argparse
 import csv
 import json
 import statistics
+import platform
+import random
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -12,7 +15,7 @@ from chaos_benchmark import port,ready
 ROOT=Path(__file__).resolve().parent
 
 
-def trial(workers, replicas, concurrency, tables, hands, replication='delta', lock_scope='table'):
+def trial(workers, replicas, concurrency, tables, hands, replication='delta', lock_scope='table', warmup=0, samples=None, policy='least'):
     ports=set()
     while len(ports)<workers+1: ports.add(port())
     ports=list(ports)
@@ -26,11 +29,11 @@ def trial(workers, replicas, concurrency, tables, hands, replication='delta', lo
         for i in range(workers):
             spawn(["worker","--port",str(ports[i]),"--lock-scope",lock_scope])
             ready(urls[i],"/health")
-        spawn(["gateway","--port",str(ports[-1]),"--workers",",".join(urls[:-1]),"--replicas",str(replicas),"--replication",replication])
+        spawn(["gateway","--port",str(ports[-1]),"--workers",",".join(urls[:-1]),"--replicas",str(replicas),"--replication",replication,"--policy",policy])
         ready(urls[-1],"/api/workers")
         result=subprocess.run([sys.executable,str(ROOT/"benchmark.py"),"--url",urls[-1],
                                "--tables",str(tables),"--hands",str(hands),
-                               "--concurrency",str(concurrency)],capture_output=True,text=True,timeout=600)
+                               "--concurrency",str(concurrency),"--warmup-hands",str(warmup),*(["--samples",str(samples)] if samples else [])],capture_output=True,text=True,timeout=600)
         if result.returncode: raise RuntimeError(result.stdout+" "+result.stderr)
         return dict(workers=workers,lock_scope=lock_scope,**json.loads(result.stdout)["summary"])
     finally:
@@ -41,6 +44,14 @@ def trial(workers, replicas, concurrency, tables, hands, replication='delta', lo
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+
+
+def write_metadata(out,args):
+    try:commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
+    except (OSError,subprocess.CalledProcessError):commit="unknown"
+    data=dict(commit=commit,python=sys.version,platform=platform.platform(),cpu_count=os.cpu_count(),
+              topology="single host / separate processes",parameters=vars(args))
+    (out/"metadata.json").write_text(json.dumps(data,indent=2))
 
 
 def chart(path, rows, xkey, ykey, groupkey, title, xlabel, ylabel):
@@ -89,24 +100,31 @@ def main():
     p.add_argument("--tables",type=int,default=24)
     p.add_argument("--hands",type=int,default=5)
     p.add_argument("--out",default="experiments")
+    p.add_argument("--warmup",type=int,default=1)
+    p.add_argument("--seed",type=int,default=339)
+    p.add_argument("--raw-samples",action="store_true")
     a=p.parse_args()
     workers=sorted(set(map(int,a.workers.split(","))))
     conc=sorted(set(map(int,a.concurrency.split(","))))
-    if min(workers+conc+[a.repeats,a.tables,a.hands])<1:p.error("positive parameters required")
+    if min(workers+conc+[a.repeats,a.tables,a.hands])<1 or a.warmup<0:p.error("positive parameters required")
     out=Path(a.out)
     out.mkdir(parents=True,exist_ok=True)
+    write_metadata(out,a)
     rows=[]
+    rng=random.Random(a.seed)
+    configurations=[(w,c,replicas) for w in workers for c in conc for replicas in ([0,1] if w>1 else [0])]
     for n in range(a.repeats):
-        for w in workers:
-            for c in conc:
-                for replicas in ([0,1] if w>1 else [0]):
-                    row=dict(repeat=n,**trial(w,replicas,c,a.tables,a.hands))
-                    rows.append(row)
-                    print(row,flush=True)
-                    with (out/"trials.csv").open("w",newline="") as f:
-                        writer=csv.DictWriter(f,fieldnames=list(rows[0]))
-                        writer.writeheader()
-                        writer.writerows(rows)
+        order=configurations[:]
+        rng.shuffle(order)
+        for w,c,replicas in order:
+            sample_path=out/f"samples-r{n}-w{w}-c{c}-b{replicas}.csv" if a.raw_samples else None
+            row=dict(repeat=n,**trial(w,replicas,c,a.tables,a.hands,warmup=a.warmup,samples=sample_path))
+            rows.append(row)
+            print(row,flush=True)
+            with (out/"trials.csv").open("w",newline="") as f:
+                writer=csv.DictWriter(f,fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
     base=[r for r in rows if r["replica_target"]==0]
     chart(out/"throughput.svg",base,"workers","actions_per_second","concurrency",
           "Scale-out throughput","Worker processes","Actions / second")

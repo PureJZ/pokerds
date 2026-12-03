@@ -122,3 +122,7 @@ Open http://localhost:8080. This runs 3 etcd members, 2 speculative game workers
 ### Default-mode retry receipts
 
 The ordinary single-coordinator gateway also stores up to 128 command receipts in the replicated table snapshot. Requests with a stable ID can be deduplicated across worker migration or gateway journal restart. A duplicate join returns the same seat credential; repeated create returns the same room. Browser retries use the same ID within a single request attempt sequence. Old IDs may be evicted and are not a permanent exactly-once guarantee. Keep join request IDs private. The quorum mode also retains its own atomic receipt ledger.
+
+### Reproducible benchmark trials
+
+The load generator supports `--warmup-hands`, `--stack` and `--samples raw.csv`. Busted bots rebuy between hands; action latency excludes rebuy and hand-start requests, while wall-clock throughput includes their cost. Trial order is randomized with a recorded seed in the scale runner; game decks still use secure random shuffling, so the seed controls experiment order, not dealt cards. `run_experiments.py --raw-samples` retains per-action observations and writes metadata.json with commit, platform, CPU count and workload parameters. CI executes small end-to-end benchmark, graph-generation and chaos smoke tests. Local process trials must not be represented as multi-host results.
