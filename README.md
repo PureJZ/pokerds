@@ -142,3 +142,7 @@ For heterogeneous-load experiments on fresh clusters, use `python3 skew_benchmar
 ## Deploy a password-gated HTTPS demo
 
 See [the hosted deployment guide](docs/deployment.md#hosted-class-demo-recommended). Provision your own authorized Docker VPS and DNS hostname, then run `python3 deploy/setup_hosted.py YOUR_HOSTNAME` and `make hosted-up`. The hosted Compose overlay adds Caddy-managed HTTPS, shared demo credentials, global Nginx resource limits and automatic container restarts without changing the local development defaults. No hosting account or domain is automatically created.
+
+### Lobby and mobile play
+
+The lobby now supports live room search, variant filters and available-seat filtering, plus three browser-local table themes. The game includes a synchronized bet slider, mobile-sized controls, spectator/seat status and guarded reconnect handling. Lobby polling is throttled to reduce repeated full-cluster scans. Browser-level tests are separate from the server unit tests.
