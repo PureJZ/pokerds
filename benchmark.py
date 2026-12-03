@@ -34,7 +34,7 @@ def play(base, table, hands):
             while state["street"]!="finished":
                 actor = state["turn"]
                 player = state["players"][actor]
-                action = ("discard" if state["street"]=="discard" else
+                action = (state["street"] if state["street"] in ("discard","reveal") else
                           "call" if state["bet"]>player["street_paid"] else "check")
                 data = {"token":tokens[actor],"action":action,"amount":0,
                         "hand":state["hand"],"request_id":str(state["version"])}
@@ -57,7 +57,7 @@ def main():
     p.add_argument("--tables",type=int,default=20)
     p.add_argument("--hands",type=int,default=5)
     p.add_argument("--concurrency",type=int,default=10)
-    p.add_argument("--variant",choices=["holdem","omaha","pineapple"],default="holdem")
+    p.add_argument("--variant",choices=["holdem","omaha","pineapple","early-pineapple","shortdeck","competition","doubleboard"],default="holdem")
     p.add_argument("--csv")
     args=p.parse_args()
     if min(args.tables,args.hands,args.concurrency)<1: p.error("positive workload required")

@@ -71,7 +71,7 @@ class Worker:
                         raise APIError(400, "Table name must contain 1–64 characters")
                     if ident in self.tables:
                         raise APIError(409, "Table ID exists")
-                    self.tables[ident] = Table(ident, name.strip(), data.get("variant"))
+                    self.tables[ident] = Table(ident, name.strip(), data.get("variant"), data.get("rules"))
                     return 201, self.tables[ident].summary()
             match = TABLE_PATH.fullmatch(path)
             if not match:

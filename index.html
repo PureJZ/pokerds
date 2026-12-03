@@ -13,18 +13,18 @@ main{max-width:1100px;margin:auto;padding:28px 20px}h1,h2,h3{margin:0 0 15px}h1{
 <div id="lobby"><h1>Find your table.</h1><p class="muted">Create a room, invite friends, and play across a cluster of game workers.</p>
 <div class="layout"><div><section class="panel"><h2>Create a table</h2><form id="create">
 <label>Table name<input id="roomName" maxlength="64" required placeholder="Friday night"></label>
-<label>Variant<select id="variant"><option value="holdem">Texas Hold'em</option><option value="omaha">Omaha</option><option value="pineapple">Crazy Pineapple</option></select></label>
-<button class="primary">Create room</button></form></section><section class="panel"><h2>Open tables</h2><div id="rooms" class="tablelist"></div></section></div>
+<label>Variant<select id="variant"><option value="holdem">Texas Hold'em</option><option value="omaha">Omaha</option><option value="pineapple">Crazy Pineapple</option><option value="early-pineapple">Pineapple</option><option value="shortdeck">Short Deck</option><option value="competition">Discard &amp; Reveal</option><option value="doubleboard">Double Board</option><option value="custom">Custom rules</option></select></label>
+<label>Seats<input id="maxSeats" type="number" min="2" max="9" value="6" required></label><label>Starting chips<input id="stack" type="number" min="20" value="1000" required></label><label>Small blind<input id="sb" type="number" min="1" value="5" required></label><label>Big blind<input id="bb" type="number" min="2" value="10" required></label><div id="custom" class="controls hidden"><label>Hole cards<input id="holes" type="number" min="2" max="5" value="3"></label><label>Discard<select id="discardRule"><option value="">None</option><option value="preflop">Preflop</option><option value="flop">After flop</option></select></label><label>Boards<select id="boards"><option>1</option><option>2</option></select></label><label><input type="checkbox" id="short"> Short deck</label><label><input type="checkbox" id="exact"> Exactly two hole cards</label><label><input type="checkbox" id="reveal"> Reveal after discard</label></div><button class="primary">Create room</button></form></section><section class="panel"><h2>Open tables</h2><div id="rooms" class="tablelist"></div></section></div>
 <aside class="panel"><h2>Cluster</h2><div id="workers"></div><small><span id="policy">Table placement: least table count</span></small></aside></div></div>
 <div id="game" class="hidden"><button id="back">← Lobby</button><h1 id="title" style="margin-top:20px"></h1><div class="layout"><div class="panel">
-<div class="felt"><small id="street"></small><div id="board" class="cards"></div><strong id="pot"></strong></div><div class="seats" id="seats"></div>
+<div class="felt"><small id="street"></small><div id="board" class="cards"></div><div id="board2" class="cards hidden"></div><strong id="pot"></strong></div><div class="seats" id="seats"></div>
 <div id="result"></div><form id="join"><input id="playerName" maxlength="32" required placeholder="Your name"><button class="primary">Take a seat</button></form>
-<div id="play" class="hidden"><div class="controls"><button id="start" class="primary">Start next hand</button><button data-act="fold">Fold</button><button data-act="check">Check</button><button data-act="call">Call</button><input id="amount" type="number" min="10" step="1" value="20"><button data-act="raise">Raise to</button></div><p id="turnText" class="muted"></p><div id="discard" class="controls"></div></div>
-</div><aside class="panel"><h2>Table info</h2><p id="info"></p><button id="invite">Copy invitation</button><p class="muted">Blinds 5 / 10 · 1,000 starting chips · 2–6 players</p><small>Seat identity is saved per browser tab. Share the table URL with friends.</small></aside></div></div>
+<div id="play" class="hidden"><div class="controls"><button id="start" class="primary">Start next hand</button><button data-act="fold">Fold</button><button data-act="check">Check</button><button data-act="call">Call</button><input id="amount" type="number" min="10" step="1" value="20"><button data-act="raise">Raise to</button><button id="allin">All in</button></div><p id="turnText" class="muted"></p><div id="discard" class="controls"></div></div>
+</div><aside class="panel"><h2>Table info</h2><p id="info"></p><button id="invite">Copy invitation</button><p class="muted" id="rulesInfo"></p><h3>Recent actions</h3><div id="history"></div><small>Seat identity is saved per browser tab. Share the table URL with friends.</small></aside></div></div>
 <div id="error" class="error" role="alert"></div></main>
 <script>
 const $=id=>document.getElementById(id);
-const variants={holdem:"Texas Hold'em",omaha:"Omaha",pineapple:"Crazy Pineapple"};
+const variants={holdem:"Texas Hold'em",omaha:"Omaha",pineapple:"Crazy Pineapple","early-pineapple":"Pineapple",shortdeck:"Short Deck",competition:"Discard & Reveal",doubleboard:"Double Board",custom:"Custom"};
 let room=null, state=null, busy=false, polling=false;
 const token=()=>room&&sessionStorage.getItem("seat:"+room);
 function error(message){$("error").textContent=message||""}
@@ -37,35 +37,39 @@ function cards(node,values,count=values.length){node.replaceChildren();for(let i
 function selectRoom(id){room=id;state=null;location.hash=id||"";$("lobby").classList.toggle("hidden",!!id);$("game").classList.toggle("hidden",!id);error("");}
 function render(s){
  state=s;$("title").textContent=s.name;$("street").textContent=s.street.toUpperCase()+" · HAND "+s.hand;$("pot").textContent="Pot: "+s.pot;
- cards($("board"),s.board);
+ cards($("board"),s.board);cards($("board2"),s.board2);$("board2").classList.toggle("hidden",s.rules.boards!==2);
  $("seats").replaceChildren();
- s.players.forEach((p,i)=>{const seat=el("div","","seat"+(s.turn===i?" turn":"")+(p.folded&&s.street!=="waiting"?" fold":""));seat.append(el("strong",p.name+(s.seat===i?" (you)":"")+(s.button===i?" · D":"")),el("div",p.chips+" chips", "muted"),el("small",p.street_paid?"Bet: "+p.street_paid:""));const c=el("div","","cards");cards(c,p.hole,p.card_count);seat.append(c);$("seats").append(seat)});
+ s.players.forEach((p,i)=>{const seat=el("div","","seat"+(s.turn===i?" turn":"")+(p.folded&&s.street!=="waiting"?" fold":""));seat.append(el("strong",p.name+(s.seat===i?" (you)":"")+(s.button===i?" · D":"")),el("div",p.chips+" chips", "muted"),el("small",p.street_paid?"Bet: "+p.street_paid:""));const c=el("div","","cards");cards(c,p.hole.length?p.hole:p.exposed,p.card_count);seat.append(c);$("seats").append(seat)});
  $("result").textContent=s.street==="finished"?s.result.map(r=>r.name+" receives "+r.amount+" chips").join(" · "):"";
- const seated=s.seat!==null,waiting=["waiting","finished"].includes(s.street),myturn=seated&&s.turn===s.seat&&!waiting,discarding=s.street==="discard";
+ const seated=s.seat!==null,waiting=["waiting","finished"].includes(s.street),myturn=seated&&s.turn===s.seat&&!waiting,discarding=s.street==="discard"||s.street==="reveal";
  $("join").classList.toggle("hidden",seated||!waiting);$("play").classList.toggle("hidden",!seated);
  $("start").disabled=busy||!waiting||s.players.filter(p=>p.chips>0).length<2;
  const me=seated?s.players[s.seat]:null,owed=me?Math.max(0,s.bet-me.street_paid):0;
- document.querySelectorAll("[data-act]").forEach(b=>{const a=b.dataset.act;b.disabled=busy||!myturn||discarding||(a==="check"&&owed>0)||(a==="call"&&owed===0)||(a==="raise"&&s.bet+s.min_raise-me.street_paid>me.chips);if(a==="call")b.textContent="Call "+(me?Math.min(owed,me.chips):0)});
+ document.querySelectorAll("[data-act]").forEach(b=>{const a=b.dataset.act;b.disabled=busy||!myturn||discarding||(a==="check"&&owed>0)||(a==="call"&&owed===0)||(a==="raise"&&(!s.can_raise||s.bet+s.min_raise-me.street_paid>me.chips));if(a==="call")b.textContent="Call "+(me?Math.min(owed,me.chips):0)});
+ $("allin").disabled=busy||!myturn||discarding||(!s.can_raise&&me.chips>owed);
  $("amount").min=s.bet+s.min_raise;
  if(document.activeElement!==$("amount"))$("amount").value=s.bet+s.min_raise;
- $("turnText").textContent=myturn?(discarding?"Choose a card to discard.":"Your turn."):(waiting?"Waiting for a hand.":s.players[s.turn]?.name+"'s turn");
+ $("turnText").textContent=myturn?(discarding?(s.street==="reveal"?"Choose a card to reveal.":"Choose a card to discard."):"Your turn."):(waiting?"Waiting for a hand.":s.players[s.turn]?.name+"'s turn");
  $("discard").replaceChildren();
- if(myturn&&discarding)me.hole.forEach((c,i)=>{const b=el("button","Discard "+c);b.disabled=busy;b.onclick=()=>act("discard",i);$("discard").append(b)});
+ if(myturn&&discarding)me.hole.forEach((c,i)=>{const b=el("button",(s.street==="reveal"?"Reveal ":"Discard ")+c);b.disabled=busy;b.onclick=()=>act(s.street,i);$("discard").append(b)});
+ $("rulesInfo").textContent="Blinds "+s.rules.small_blind+"/"+s.rules.big_blind+" · "+s.rules.stack+" starting chips · "+s.rules.seats+" seats";$("history").replaceChildren(...s.history.slice().reverse().map(a=>el("div",s.players[a.seat].name+" · "+a.action+(a.amount?" "+a.amount:""),"muted")));
  $("info").textContent=variants[s.variant]+" · Worker "+s.worker+" · State version "+s.version+" · Backups "+s.replica_count+"/"+s.replication_target;
 }
 async function refresh(){
  if(polling||busy)return;polling=true;const current=room;
  try{if(current){const s=await api("tables/"+current+"?token="+encodeURIComponent(token()||""));if(current===room&&!busy&&(!state||s.version>=state.version))render(s)}
  else{const [r,w]=await Promise.all([api("tables"),api("workers")]);if(room)return;
- $("rooms").replaceChildren();if(!r.tables.length)$("rooms").append(el("p","No tables yet.","muted"));r.tables.forEach(t=>{const row=el("div","","room");const text=el("div");text.append(el("strong",t.name),el("div",variants[t.variant]+" · "+t.seats+"/6 · "+t.street,"muted"));const b=el("button","Open");b.onclick=()=>{selectRoom(t.id);refresh()};row.append(text,b);$("rooms").append(row)});
+ $("rooms").replaceChildren();if(!r.tables.length)$("rooms").append(el("p","No tables yet.","muted"));r.tables.forEach(t=>{const row=el("div","","room");const text=el("div");text.append(el("strong",t.name),el("div",variants[t.variant]+" · "+t.seats+"/"+t.rules.seats+" · "+t.street,"muted"));const b=el("button","Open");b.onclick=()=>{selectRoom(t.id);refresh()};row.append(text,b);$("rooms").append(row)});
  $("policy").textContent="Placement: "+w.policy;$("workers").replaceChildren();w.workers.forEach(w=>{const row=el("div","","worker");row.append(el("strong","Worker "+w.id),el("small",w.online?w.tables+" tables · "+w.replicas+" replicas":"Offline"));$("workers").append(row)})}}
  catch(e){if(current===room)error(e.message)}finally{polling=false}
 }
 async function mutate(fn){if(busy)return;busy=true;error("");try{await fn()}catch(e){error(e.message)}finally{busy=false;if(state&&room)render(state);refresh()}}
-$("create").onsubmit=e=>{e.preventDefault();mutate(async()=>{const s=await api("tables",{name:$("roomName").value,variant:$("variant").value});selectRoom(s.id)})};
+$("variant").onchange=()=>$("custom").classList.toggle("hidden",$("variant").value!=="custom");
+$("create").onsubmit=e=>{e.preventDefault();mutate(async()=>{const rules={seats:Number($("maxSeats").value),stack:Number($("stack").value),small_blind:Number($("sb").value),big_blind:Number($("bb").value)};if($("variant").value==="custom")Object.assign(rules,{hole_cards:Number($("holes").value),discard:$("discardRule").value||null,boards:Number($("boards").value),short_deck:$("short").checked,exact_two:$("exact").checked,reveal:$("reveal").checked});const s=await api("tables",{name:$("roomName").value,variant:$("variant").value,rules});selectRoom(s.id)})};
 $("join").onsubmit=e=>{e.preventDefault();mutate(async()=>{const r=await api("tables/"+room+"/join",{name:$("playerName").value});sessionStorage.setItem("seat:"+room,r.token);render(r.state)})};
 $("start").onclick=()=>mutate(async()=>render(await api("tables/"+room+"/start",{token:token()})));
 function act(action,amount){mutate(async()=>{const id=Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16)).join("-");render(await api("tables/"+room+"/action",{token:token(),action,amount,request_id:id,hand:state.hand}))})}
+$("allin").onclick=()=>{const me=state.players[state.seat],total=me.chips+me.street_paid;act(total<=state.bet?"call":"raise",total)};
 document.querySelectorAll("[data-act]").forEach(b=>b.onclick=()=>act(b.dataset.act,Number($("amount").value)));
 $("back").onclick=()=>{selectRoom(null);refresh()};
 $("invite").onclick=async()=>{try{await navigator.clipboard.writeText(location.href);$("invite").textContent="Copied"}catch(e){error("Copy the URL from your address bar.")}};

@@ -4,24 +4,67 @@ from copy import deepcopy
 from itertools import combinations
 from secrets import token_urlsafe, SystemRandom
 
-VARIANTS = {"holdem": 2, "omaha": 4, "pineapple": 3}
+VARIANTS = {"holdem": 2, "omaha": 4, "pineapple": 3, "early-pineapple": 3,
+            "shortdeck": 2, "competition": 3, "doubleboard": 2, "custom": 2}
+PRESETS = {
+    "pineapple": {"discard": "flop"},
+    "early-pineapple": {"discard": "preflop"},
+    "shortdeck": {"short_deck": True},
+    "competition": {"discard": "flop", "reveal": True},
+    "doubleboard": {"boards": 2},
+    "omaha": {"exact_two": True},
+}
+
+
+def rules_for(variant, options=None):
+    if variant not in VARIANTS: raise ValueError("Unknown variant")
+    options = {} if options is None else options
+    if not isinstance(options, dict): raise ValueError("Rules must be an object")
+    rules = dict(hole_cards=VARIANTS[variant], discard=None, reveal=False,
+                 short_deck=False, exact_two=False, boards=1, seats=6,
+                 stack=1000, small_blind=5, big_blind=10)
+    rules.update(PRESETS.get(variant, {}))
+    allowed = {"seats","stack","small_blind","big_blind"}
+    if variant == "custom": allowed |= {"hole_cards","discard","reveal","short_deck","exact_two","boards"}
+    if set(options)-allowed: raise ValueError("Unsupported option for variant")
+    rules.update(options)
+    for key, low, high in [("hole_cards",2,5),("boards",1,2),("seats",2,9),
+                           ("stack",20,1000000),("small_blind",1,100000),
+                           ("big_blind",2,200000)]:
+        if type(rules[key]) is not int or not low <= rules[key] <= high:
+            raise ValueError("Invalid "+key)
+    if not rules["small_blind"] < rules["big_blind"] <= rules["stack"]:
+        raise ValueError("Require small blind < big blind <= stack")
+    if rules["discard"] not in (None,"preflop","flop"):
+        raise ValueError("Invalid discard phase")
+    if rules["discard"] and rules["hole_cards"] < 3:
+        raise ValueError("Discard requires at least three hole cards")
+    for k in ("reveal","short_deck","exact_two"):
+        if type(rules[k]) is not bool: raise ValueError("Invalid "+k)
+    if rules["reveal"] and not rules["discard"]: raise ValueError("Reveal requires discard")
+    deck_size = 36 if rules["short_deck"] else 52
+    if rules["seats"]*rules["hole_cards"]+rules["boards"]*8 > deck_size:
+        raise ValueError("Too many seats/cards for deck")
+    return rules
+
 RANKS = "23456789TJQKA"
 SUITS = "cdhs"
 STREETS = ("preflop", "flop", "turn", "river")
 
 
-def rank5(cards):
+def rank5(cards, short_deck=False):
     vals = sorted((RANKS.index(c[0]) + 2 for c in cards), reverse=True)
     counts = Counter(vals)
     groups = sorted(((n, v) for v, n in counts.items()), reverse=True)
     unique = sorted(counts)
     straight = 5 if unique == [2, 3, 4, 5, 14] else (
         unique[-1] if len(unique) == 5 and unique[-1]-unique[0] == 4 else 0)
+    if short_deck and unique == [6,7,8,9,14]: straight = 9
     flush = len({c[1] for c in cards}) == 1
     if flush and straight: return (8, straight)
     if groups[0][0] == 4: return (7, groups[0][1], groups[1][1])
-    if groups[0][0] == 3 and groups[1][0] == 2: return (6, groups[0][1], groups[1][1])
-    if flush: return (5, *vals)
+    if groups[0][0] == 3 and groups[1][0] == 2: return (5 if short_deck else 6, groups[0][1], groups[1][1])
+    if flush: return (6 if short_deck else 5, *vals)
     if straight: return (4, straight)
     if groups[0][0] == 3: return (3, groups[0][1], *sorted((v for v in counts if counts[v] == 1), reverse=True))
     if groups[0][0] == groups[1][0] == 2: return (2, groups[0][1], groups[1][1], groups[2][1])
@@ -29,16 +72,22 @@ def rank5(cards):
     return (0, *vals)
 
 
-def best_rank(hole, board, variant):
-    if variant == "omaha":
-        return max(rank5(h+b) for h in combinations(hole, 2) for b in combinations(board, 3))
-    return max(rank5(c) for c in combinations(hole+board, 5))
+def best_rank(hole, board, variant, rules=None):
+    rules = rules or rules_for(variant)
+    if rules["exact_two"]:
+        return max(rank5(h+b,rules["short_deck"]) for h in combinations(hole,2) for b in combinations(board,3))
+    return max(rank5(c,rules["short_deck"]) for c in combinations(hole+board,5))
 
 
 class Table:
-    def __init__(self, table_id, name, variant):
+    def __init__(self, table_id, name, variant, options=None):
         if variant not in VARIANTS: raise ValueError("Unknown variant")
         self.id, self.name, self.variant = table_id, name, variant
+        self.rules = rules_for(variant, options)
+        self.board2 = []
+        self.resume_street = None
+        self.history = []
+        self.acted = set()
         self.players = []
         self.street = "waiting"
         self.board = []
@@ -47,7 +96,7 @@ class Table:
         self.turn = None
         self.pending = set()
         self.bet = 0
-        self.min_raise = 10
+        self.min_raise = self.rules["big_blind"]
         self.hand = 0
         self.version = 0
         self.result = []
@@ -55,9 +104,9 @@ class Table:
 
     def join(self, name):
         if self.street not in ("waiting", "finished"): raise ValueError("Hand in progress")
-        if len(self.players) >= 6: raise ValueError("Table full")
+        if len(self.players) >= self.rules["seats"]: raise ValueError("Table full")
         token = token_urlsafe(24)
-        self.players.append(dict(name=name[:32], token=token, chips=1000, hole=[],
+        self.players.append(dict(name=name[:32], token=token, chips=self.rules["stack"], hole=[], exposed=[],
                                  folded=True, paid=0, street_paid=0))
         self.version += 1
         return token
@@ -92,19 +141,21 @@ class Table:
         self.hand += 1
         self.version += 1
         self.seen.clear()
-        self.deck = [r+s for r in RANKS for s in SUITS]
+        self.deck = [r+s for r in (RANKS[4:] if self.rules["short_deck"] else RANKS) for s in SUITS]
         SystemRandom().shuffle(self.deck)
-        self.board, self.result = [], []
+        self.board, self.board2, self.result, self.history = [], [], [], []
+        self.resume_street = None
+        self.acted.clear()
         self.street = "preflop"
         self.button = self.next_in(self.button, active)
         for i,p in enumerate(self.players):
-            p.update(hole=[self.deck.pop() for _ in range(VARIANTS[self.variant])] if i in active else [],
-                     folded=i not in active, paid=0, street_paid=0)
+            p.update(hole=[self.deck.pop() for _ in range(self.rules["hole_cards"])] if i in active else [],
+                     folded=i not in active, paid=0, street_paid=0, exposed=[])
         sb = self.button if len(active) == 2 else self.next_in(self.button, active)
         bb = self.next_in(sb, active)
-        self.pay(sb, 5)
-        self.pay(bb, 10)
-        self.bet, self.min_raise = 10, 10
+        self.pay(sb, self.rules["small_blind"])
+        self.pay(bb, self.rules["big_blind"])
+        self.bet = self.min_raise = self.rules["big_blind"]
         self.pending = self.can_bet()
         self.progress(bb)
 
@@ -124,7 +175,18 @@ class Table:
             p["hole"].pop(amount)
             self.pending.remove(i)
             if self.pending: self.turn = self.next_in(i, self.pending)
-            else: self.advance("flop")
+            elif self.rules["reveal"]:
+                self.street = "reveal"
+                self.pending = self.live()
+                self.turn = self.next_in(self.button, self.pending)
+            else: self.advance(self.resume_street)
+        elif self.street == "reveal":
+            if action != "reveal" or type(amount) is not int or not 0 <= amount < len(p["hole"]):
+                raise ValueError("Choose a card to reveal")
+            p["exposed"] = [p["hole"][amount]]
+            self.pending.remove(i)
+            if self.pending: self.turn = self.next_in(i, self.pending)
+            else: self.advance(self.resume_street)
         else:
             owed = max(0, self.bet-p["street_paid"])
             if action == "fold":
@@ -137,16 +199,25 @@ class Table:
                 self.pay(i, owed)
                 self.pending.remove(i)
             elif action == "raise":
-                if type(amount) is not int or amount < self.bet+self.min_raise:
-                    raise ValueError("Raise below minimum")
+                if type(amount) is not int or amount <= self.bet:
+                    raise ValueError("Raise must exceed current bet")
                 if amount-p["street_paid"] > p["chips"]: raise ValueError("Insufficient chips")
                 if not (self.can_bet()-{i}): raise ValueError("No opponent can respond")
-                old = self.bet
+                if i in self.acted: raise ValueError("Short all-in did not reopen betting")
+                increment = amount-self.bet
+                full = increment >= self.min_raise
+                if not full and amount-p["street_paid"] != p["chips"]:
+                    raise ValueError("Only an all-in may raise below minimum")
                 self.pay(i, amount-p["street_paid"])
-                self.bet, self.min_raise = amount, amount-old
-                self.pending = self.can_bet()-{i}
+                self.bet = amount
+                if full:
+                    self.min_raise = increment
+                    self.acted.clear()
+                self.pending = {j for j in self.can_bet()-{i} if full or self.players[j]["street_paid"]<self.bet}
             else: raise ValueError("Unknown action")
+            self.acted.add(i)
             self.progress(i)
+        self.history.append(dict(seat=i, action=action, amount=amount if action=="raise" else None))
         self.seen.add(key)
         self.version += 1
 
@@ -160,11 +231,12 @@ class Table:
             self.pending = {i for i in self.pending if self.players[i]["street_paid"] < self.bet}
         if self.pending:
             self.turn = self.next_in(after, self.pending)
-        elif self.street == "flop" and self.variant == "pineapple":
+        elif self.street == self.rules["discard"]:
+            self.resume_street = self.street
             self.street = "discard"
-            self.pending = {i for i in self.live() if len(self.players[i]["hole"]) == 3}
+            self.pending = self.live()
             self.turn = self.next_in(self.button, self.pending)
-            if self.turn is None: self.advance("flop")
+            if self.turn is None: self.advance(self.resume_street)
         else:
             self.advance(self.street)
 
@@ -175,14 +247,20 @@ class Table:
         self.street = STREETS[STREETS.index(street)+1]
         self.deck.pop()
         self.board.extend(self.deck.pop() for _ in range(3 if self.street == "flop" else 1))
+        if self.rules["boards"] == 2:
+            self.deck.pop()
+            self.board2.extend(self.deck.pop() for _ in range(3 if self.street == "flop" else 1))
         for p in self.players: p["street_paid"] = 0
-        self.bet, self.min_raise = 0, 10
+        self.acted.clear()
+        self.bet, self.min_raise = 0, self.rules["big_blind"]
         self.pending = self.can_bet()
         self.progress(self.button)
 
     def finish(self):
         live = self.live()
-        scores = {i: best_rank(self.players[i]["hole"], self.board, self.variant) for i in live} if len(live)>1 else {}
+        boards = [self.board,self.board2] if self.rules["boards"]==2 else [self.board]
+        scores = [{i: best_rank(self.players[i]["hole"], board, self.variant, self.rules) for i in live}
+                  for board in boards] if len(live)>1 else [{}]
         levels = sorted({p["paid"] for p in self.players if p["paid"]})
         last = 0
         awards = Counter()
@@ -194,10 +272,15 @@ class Table:
             if not eligible: # Unmatched contribution is returned rather than destroyed.
                 for i in contributors: awards[i] += pot//len(contributors)
                 continue
-            winners = eligible if len(eligible)==1 else {i for i in eligible if scores[i]==max(scores[j] for j in eligible)}
-            share, extra = divmod(pot, len(winners))
-            ordered = sorted(winners, key=lambda i: (i-self.button-1)%len(self.players))
-            for n,i in enumerate(ordered): awards[i] += share + (n<extra)
+            if len(eligible)==1:
+                awards[next(iter(eligible))] += pot
+                continue
+            base, odd = divmod(pot,len(scores))
+            for board_index, ranking in enumerate(scores):
+                winners = {i for i in eligible if ranking[i]==max(ranking[j] for j in eligible)}
+                share, extra = divmod(base+(board_index<odd),len(winners))
+                ordered = sorted(winners,key=lambda i:(i-self.button-1)%len(self.players))
+                for n,i in enumerate(ordered): awards[i] += share+(n<extra)
         for i,amount in awards.items(): self.players[i]["chips"] += amount
         self.result = [{"name":self.players[i]["name"],"amount":v} for i,v in awards.items()]
         self.street, self.turn = "finished", None
@@ -207,6 +290,7 @@ class Table:
         """Internal only: includes secret cards, seat tokens and retry history."""
         data = deepcopy(self.__dict__)
         data["pending"] = sorted(self.pending)
+        data["acted"] = sorted(self.acted)
         data["seen"] = sorted([list(key) for key in self.seen])
         return data
 
@@ -215,12 +299,13 @@ class Table:
         data = deepcopy(snapshot)
         table = cls(data["id"], data["name"], data["variant"])
         data["pending"] = set(data["pending"])
+        data["acted"] = set(data.get("acted",[]))
         data["seen"] = {tuple(key) for key in data["seen"]}
         table.__dict__.update(data)
         return table
 
     def summary(self):
-        return dict(id=self.id, name=self.name, variant=self.variant, seats=len(self.players), street=self.street)
+        return dict(id=self.id, name=self.name, variant=self.variant, seats=len(self.players), street=self.street, rules=deepcopy(self.rules))
 
     def view(self, token=None):
         seat = self.seat(token) if token else None
@@ -230,8 +315,8 @@ class Table:
             visible = i==seat or (showdown and not p["folded"])
             players.append(dict(name=p["name"],chips=p["chips"],paid=p["paid"],
                                 folded=p["folded"],hole=p["hole"][:] if visible else [],
-                                card_count=len(p["hole"]),street_paid=p["street_paid"]))
-        return dict(**self.summary(),players=players,seat=seat,board=self.board[:],button=self.button,
+                                card_count=len(p["hole"]),street_paid=p["street_paid"],exposed=p.get("exposed",[])[:]))
+        return dict(**self.summary(),players=players,seat=seat,board=self.board[:],board2=self.board2[:],button=self.button,
                     turn=self.turn,hand=self.hand,version=self.version,bet=self.bet,min_raise=self.min_raise,
                     pot=sum(p["paid"] for p in self.players) if self.street!="finished" else 0,
-                    result=self.result[:])
+                    result=self.result[:],history=self.history[-20:],can_raise=seat is not None and seat not in self.acted and len(self.can_bet()-{seat})>0)
