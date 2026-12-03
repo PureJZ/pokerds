@@ -63,3 +63,7 @@ The experiment runner starts fresh local processes for each trial, writes raw ob
 ## Incremental replication and table isolation
 
 The baseline is preserved at branch baseline/full-snapshot. Workers now default to independent table locks; start workers with --lock-scope global for the original lock design. Gateway flag --replication snapshot sends a complete checkpoint on each changed state; --replication delta (default) sends versioned, hashed state-field changes and checkpoints every --checkpoint-every updates (default 16). Missing or divergent replicas request a fresh checkpoint. Recovery replays the retained checkpoint and records. These are state-change records, not deterministic command events; the primary still returns a full snapshot to the gateway. The metric replica_bytes counts attempted serialized gateway-to-backup payload bytes, excluding HTTP framing; it is not total network bandwidth.
+
+## Activity-aware placement and rebalancing
+
+Gateway policies now include random, weighted, and two-choice. Weighted load = table count + exponentially decayed recent mutations (30-second half-life); this is an application-level load proxy, not CPU utilization. The admin endpoint POST /api/admin/rebalance performs at most one improving migration per invocation, with a minimum load gap of 5 and per-table cooldown of 30 seconds. It is not an automatic background scheduler. GET /api/events exposes the last 200 migration/failover records without private card data. All ownership remains centralized at one gateway.

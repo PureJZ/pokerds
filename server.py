@@ -7,6 +7,7 @@ import time
 import os
 import sqlite3
 import hmac
+import random
 from collections import Counter
 import urllib.error
 import urllib.parse
@@ -162,6 +163,9 @@ class Entry:
         self.lock = threading.RLock()
         self.needs_restore = False
         self.changed = threading.Condition(self.lock)
+        self.activity = 0.0
+        self.last_activity = time.monotonic()
+        self.last_migration = 0.0
 
 
 class Gateway:
@@ -180,12 +184,27 @@ class Gateway:
         self.metrics_lock = threading.Lock()
         self.metrics = Counter()
         self.admin_token = admin_token
+        self.events = []
+        self.events_lock = threading.Lock()
         self.journal = Journal(journal,self.workers) if journal else None
         if self.journal:
             for ident,owner,snap in self.journal.load():
                 entry = Entry(owner,snap)
                 entry.needs_restore = True
                 self.entries[ident] = entry
+
+    def record_event(self, kind, ident, **details):
+        with self.events_lock:
+            self.events.append(dict(time=time.time(),kind=kind,table=ident,**details))
+            self.events = self.events[-200:]
+
+    def load_of(self, entry, now):
+        return entry.activity * (0.5 ** (max(0,now-entry.last_activity)/30))
+
+    def note_activity(self, entry):
+        now = time.monotonic()
+        entry.activity = self.load_of(entry,now)+1
+        entry.last_activity = now
 
     def persist(self, ident, owner, snap):
         if self.journal:
@@ -217,12 +236,14 @@ class Gateway:
     def health(self):
         result = []
         entries = list(self.entries.values())
+        now = time.monotonic()
         for i in range(len(self.workers)):
             try:
                 code, body = self.rpc(i, "GET", "/health")
                 if code == 200:
                     result.append({"id": i, "online": True,
                         "tables": sum(e.owner == i for e in entries),
+                        "activity": round(sum(self.load_of(e,now) for e in entries if e.owner==i),3),
                         "replicas": body.get("replicas", 0)})
                     continue
             except APIError: pass
@@ -236,6 +257,11 @@ class Gateway:
                 i = self.next_worker
                 self.next_worker = (i+1) % len(self.workers)
                 if i in ids: return i
+        if self.policy == "random": return random.choice(available)["id"]
+        if self.policy == "weighted": return min(available,key=lambda w:(w["activity"]+w["tables"],w["id"]))["id"]
+        if self.policy == "two-choice":
+            choices=random.sample(available,min(2,len(available)))
+            return min(choices,key=lambda w:(w["activity"]+w["tables"],w["id"]))["id"]
         return min(available, key=lambda w: (w["tables"], w["id"]))["id"]
 
     def replicate(self, ident, entry, previous=None):
@@ -296,7 +322,10 @@ class Gateway:
                 entry.needs_restore = False
                 self.count("recoveries")
                 self.count("recovery_ms_total", round((time.monotonic()-start)*1000))
-                if i != old: self.count("failovers")
+                if i != old:
+                    self.count("failovers")
+                    entry.last_migration = time.monotonic()
+                    self.record_event("failover",ident,source=old,destination=i)
                 self.replicate(ident, entry)
                 entry.changed.notify_all()
                 return
@@ -315,12 +344,40 @@ class Gateway:
             code,_ = self.rpc(target,"POST","/internal/restore/"+ident,data={"snapshot":entry.snapshot})
             if code != 200: raise APIError(503,"Destination rejected snapshot")
             self.persist(ident,target,entry.snapshot)
+            old = entry.owner
             entry.owner = target
+            entry.last_migration = time.monotonic()
+            self.record_event("migration",ident,source=old,destination=target)
             self.replicate(ident,entry)
             self.count("migrations")
             self.count("migration_ms_total",round((time.monotonic()-start)*1000))
             entry.changed.notify_all()
             return self.decorate(Table.restore(entry.snapshot).summary(),entry)
+
+    def rebalance(self, min_gap=5.0, cooldown=30.0):
+        """One improvement-only migration per invocation; no background scheduler."""
+        online = [w for w in self.health() if w["online"]]
+        if len(online)<2: return {"migrated":False,"reason":"too few workers"}
+        score = lambda w:w["tables"]+w["activity"]
+        high=max(online,key=score)
+        low=min(online,key=score)
+        gap=score(high)-score(low)
+        if gap<min_gap: return {"migrated":False,"reason":"load gap below threshold"}
+        now=time.monotonic()
+        candidates=[]
+        for ident,entry in list(self.entries.items()):
+            with entry.lock:
+                if entry.owner!=high["id"] or now-entry.last_migration<cooldown: continue
+                weight=1+self.load_of(entry,now)
+                gain=gap-abs(gap-2*weight)
+                if gain>0: candidates.append((gain,ident))
+        for _,ident in sorted(candidates,reverse=True):
+            entry=self.entries[ident]
+            with entry.lock:
+                if entry.owner!=high["id"] or time.monotonic()-entry.last_migration<cooldown: continue
+                state=self.migrate(ident,low["id"])
+                return {"migrated":True,"table":state["id"],"worker":state["worker"]}
+        return {"migrated":False,"reason":"no improving eligible table"}
 
     def decorate(self, result, entry):
         target = result.get("state", result)
@@ -329,11 +386,14 @@ class Gateway:
         return result
 
     def dispatch(self, method, path, query, data):
-        if method == "POST" and path == "/api/admin/migrate":
+        if method == "POST" and path in ("/api/admin/migrate","/api/admin/rebalance"):
             supplied = data.get("admin_token","")
             if not self.admin_token or not isinstance(supplied,str) or not hmac.compare_digest(supplied,self.admin_token):
                 raise APIError(403,"Admin migration disabled or unauthorized")
+            if path.endswith("/rebalance"): return 200,self.rebalance()
             return 200,self.migrate(data.get("table"),data.get("worker"))
+        if method == "GET" and path == "/api/events":
+            with self.events_lock: return 200,{"events":list(self.events)}
         if method == "GET" and path == "/api/workers":
             return 200, {"workers": self.health(), "policy": self.policy}
         if method == "GET" and path == "/api/metrics":
@@ -391,6 +451,7 @@ class Gateway:
                     self.persist(ident,entry.owner,body["snapshot"])
                     entry.snapshot = body["snapshot"]
                     if entry.snapshot != previous:
+                        self.note_activity(entry)
                         self.replicate(ident, entry, previous)
                     self.count("commits")
                     entry.changed.notify_all()
@@ -486,7 +547,7 @@ def main():
     parser.add_argument("--port", type=int)
     parser.add_argument("--workers", default="http://127.0.0.1:9001")
     parser.add_argument("--replicas", type=int, default=1)
-    parser.add_argument("--policy", choices=["least", "round-robin"], default="least")
+    parser.add_argument("--policy", choices=["least", "round-robin", "random", "weighted", "two-choice"], default="least")
     parser.add_argument("--journal", help="Optional gateway SQLite path (private)")
     parser.add_argument("--lock-scope", choices=["global","table"], default="table")
     parser.add_argument("--replication", choices=["snapshot","delta"], default="delta")
