@@ -5,6 +5,7 @@ commit independently. An etcd revision CAS selects exactly one transition.
 """
 import argparse
 import hashlib
+import hmac
 from copy import deepcopy
 import json
 import os
@@ -120,6 +121,21 @@ class QuorumGateway(Gateway):
 
     def quorum_dispatch(self,method,path,query,data):
         if method=="GET" and path=="/api/config":return 200,{"public_url":self.public_url,"mode":"quorum"}
+        if method=="POST" and path=="/api/admin/status":
+            supplied=data.get("admin_token")
+            if not self.admin_token or not isinstance(supplied,str) or not hmac.compare_digest(supplied,self.admin_token):
+                raise APIError(403,"Admin access denied")
+            records=[r for r,_ in self.store.list()]
+            workers=self.health()
+            for w in workers:
+                if w["online"]:w["tables"]=sum(r["worker"]==w["id"] for r in records)
+            tables=[self.decorate_record(Table.restore(r["snapshot"]).summary(),r) for r in records]
+            with self.metrics_lock:metrics=dict(self.metrics)
+            return 200,dict(workers=workers,tables=tables,events=[],metrics=metrics,
+                            policy="quorum",replication="etcd",read_only=True,
+                            metrics_scope="Responding gateway only")
+        if method=="POST" and path.startswith("/api/admin/"):
+            raise APIError(405,"Administrative mutations are disabled in quorum mode")
         if method=="GET" and path=="/api/events":return 200,{"events":[]}
         if method=="GET" and path in ("/api/workers","/api/metrics","/api/tables"):
             records=[r for r,_ in self.store.list()]
@@ -209,7 +225,7 @@ def main():
     p.add_argument("--public-url",default=os.environ.get("POKERDS_PUBLIC_URL"))
     a=p.parse_args()
     app=QuorumGateway(a.workers.split(","),EtcdStore(a.etcd.split(","),a.prefix),
-                       a.public_url,os.environ.get("POKERDS_WORKER_KEY"))
+                       a.public_url,os.environ.get("POKERDS_WORKER_KEY"),os.environ.get("POKERDS_ADMIN_TOKEN"))
     app.maintenance_thread=threading.Thread(target=app.maintain,daemon=True)
     app.maintenance_thread.start()
     server=ThreadingHTTPServer((a.host,a.port),QuorumHandler);server.app=app

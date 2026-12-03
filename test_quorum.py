@@ -95,6 +95,21 @@ class QuorumTests(unittest.TestCase):
         self.assertEqual(result["token"],again["token"])
         self.assertEqual(len(again["state"]["players"]),1)
 
+    def test_read_only_admin(self):
+        self.a.admin_token="admin-test"
+        with self.assertRaises(APIError) as e:
+            self.a.dispatch("POST","/api/admin/status",{},{"admin_token":"wrong"})
+        self.assertEqual(e.exception.status,403)
+        room=self.call(self.a,"POST","/api/tables",{"name":"private","variant":"holdem","unlisted":True})
+        data=self.call(self.a,"POST","/api/admin/status",{"admin_token":"admin-test"})
+        self.assertTrue(data["read_only"])
+        self.assertEqual(data["tables"][0]["id"],room["id"])
+        self.assertNotIn("snapshot",data["tables"][0])
+        self.assertNotIn("password_hash",data["tables"][0])
+        with self.assertRaises(APIError) as e:
+            self.a.dispatch("POST","/api/admin/migrate",{},{"admin_token":"admin-test","table":room["id"],"worker":0})
+        self.assertEqual(e.exception.status,405)
+
     def test_concurrent_cas_one_commit(self):
         room=self.call(self.a,"POST","/api/tables",{"name":"race","variant":"holdem"})
         ident=room["id"]

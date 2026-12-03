@@ -146,3 +146,7 @@ See [the hosted deployment guide](docs/deployment.md#hosted-class-demo-recommend
 ### Lobby and mobile play
 
 The lobby now supports live room search, variant filters and available-seat filtering, plus three browser-local table themes. The game includes a synchronized bet slider, mobile-sized controls, spectator/seat status and guarded reconnect handling. Lobby polling is throttled to reduce repeated full-cluster scans. Browser-level tests are separate from the server unit tests.
+
+### Hosted administration
+
+The quorum deployment supports a read-only authenticated /admin console. The hosted setup generates a separate admin secret in .env.hosted. Existing deployments can append POKERDS_ADMIN_TOKEN with a freshly generated secret. Table ownership and workers are visible; migration/rebalancing controls are disabled in quorum mode. Commit and conflict counters are local to the responding gateway and can vary when requests are load-balanced. This is not aggregated monitoring.

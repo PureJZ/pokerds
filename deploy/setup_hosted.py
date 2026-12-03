@@ -41,6 +41,7 @@ def main():
         "POKERDS_DOMAIN="+domain,
         "POKERDS_PUBLIC_URL=https://"+domain,
         "POKERDS_WORKER_KEY="+secrets.token_hex(32),
+        "POKERDS_ADMIN_TOKEN="+secrets.token_hex(32),
         "POKERDS_DEMO_HASH='"+hashed+"'",
         "POKERDS_PORT=8080",
         "COMPOSE_PROJECT_NAME=pokerds-hosted",

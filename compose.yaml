@@ -60,6 +60,7 @@ services:
     environment:
       POKERDS_WORKER_KEY: ${POKERDS_WORKER_KEY:?Set POKERDS_WORKER_KEY first}
       POKERDS_PUBLIC_URL: ${POKERDS_PUBLIC_URL:-}
+      POKERDS_ADMIN_TOKEN: ${POKERDS_ADMIN_TOKEN:-}
     depends_on: [worker1, worker2, etcd1, etcd2, etcd3]
   gateway2:
     build: .
@@ -67,6 +68,7 @@ services:
     environment:
       POKERDS_WORKER_KEY: ${POKERDS_WORKER_KEY:?Set POKERDS_WORKER_KEY first}
       POKERDS_PUBLIC_URL: ${POKERDS_PUBLIC_URL:-}
+      POKERDS_ADMIN_TOKEN: ${POKERDS_ADMIN_TOKEN:-}
     depends_on: [worker1, worker2, etcd1, etcd2, etcd3]
   proxy:
     image: nginx:1.27-alpine

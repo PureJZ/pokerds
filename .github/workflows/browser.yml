@@ -1,0 +1,25 @@
+name: Browser gameplay
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install playwright
+      - run: python -m playwright install --with-deps chromium
+      - name: Test two independent browsers
+        run: |
+          python3 launch_cluster.py --workers 2 --rebalance-interval 0 > /tmp/pokerds-browser.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8080/api/config; then break; fi
+            sleep 1
+          done
+          python3 browser_smoke.py
+      - if: failure()
+        run: cat /tmp/pokerds-browser.log || true
