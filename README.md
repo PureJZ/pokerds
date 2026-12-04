@@ -158,3 +158,7 @@ Select a number of bots (at least one seat remains for a human), then join and s
 ## CS 339 evaluation and demo
 
 See [the final-project evaluation plan](docs/evaluation-plan.md) for controlled workloads, three core graphs, a seven-minute demo outline and submission requirements. Use `make cluster` to launch the default worker architecture; the built-in practice bots make a one-human demo possible. The separate benchmark bots intentionally omit human-style delays.
+
+### Automated evaluation
+
+Run the CS339 evaluation workflow from GitHub Actions to collect three independent single-host benchmark suites. Each suite runs on its own runner; compare configurations within a suite, not raw times across runners. Each artifact includes CSV measurements, environment information, summaries and SVG charts. The scale and replication suites use three repeats, and recovery uses ten trials per backup count. These are not Williams multi-host measurements.
