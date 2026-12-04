@@ -110,6 +110,22 @@ class QuorumTests(unittest.TestCase):
             self.a.dispatch("POST","/api/admin/migrate",{},{"admin_token":"admin-test","table":room["id"],"worker":0})
         self.assertEqual(e.exception.status,405)
 
+    def test_bot_turn_committed_by_either_gateway(self):
+        import time
+        room=self.call(self.a,"POST","/api/tables",{"name":"practice","variant":"holdem",
+            "rules":{"seats":2,"bot_count":1,"turn_seconds":0}})
+        path="/api/tables/"+room["id"]
+        human=self.call(self.b,"POST",path+"/join",{"name":"Human"})["token"]
+        state=self.call(self.a,"POST",path+"/start",{"token":human})
+        self.assertTrue(state["players"][state["turn"]]["bot"])
+        self.assertEqual(state["players"][state["turn"]]["hole"],[])
+        time.sleep(1)
+        after=self.call(self.b,"GET",path)
+        self.assertEqual(after["version"],state["version"]+1)
+        self.assertEqual(after["turn"],1)
+        self.assertEqual(self.call(self.a,"GET",path)["version"],after["version"])
+        self.assertEqual(sum(p["chips"] for p in after["players"])+after["pot"],2000)
+
     def test_concurrent_cas_one_commit(self):
         room=self.call(self.a,"POST","/api/tables",{"name":"race","variant":"holdem"})
         ident=room["id"]

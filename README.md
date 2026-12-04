@@ -154,3 +154,7 @@ The quorum deployment supports a read-only authenticated /admin console. The hos
 ## Practice bot tables
 
 Select a number of bots (at least one seat remains for a human), then join and start a hand. The Practice button prefills a private six-seat room with five bots and no human timer. Bots act after a short replicated deadline, even with the human timer off. They use only their own cards and public betting information, with casual, balanced or aggressive heuristics; they are not GTO solvers. Busted bots rebuy between hands, and human players still rebuy explicitly. Automated actions use the existing serialized worker mutation or quorum CAS path, rather than a browser-side game engine. The browser keeps card elements stable across updates and disables card animations to eliminate turn flicker. Public game views mark bots without revealing their seat tokens. The ordinary benchmark remains a separate controlled workload for reproducible performance measurements.
+
+## CS 339 evaluation and demo
+
+See [the final-project evaluation plan](docs/evaluation-plan.md) for controlled workloads, three core graphs, a seven-minute demo outline and submission requirements. Use `make cluster` to launch the default worker architecture; the built-in practice bots make a one-human demo possible. The separate benchmark bots intentionally omit human-style delays.
