@@ -3,7 +3,7 @@ from collections import Counter
 from copy import deepcopy
 from itertools import combinations
 from secrets import token_urlsafe, SystemRandom, token_hex, compare_digest
-from hashlib import pbkdf2_hmac
+from hashlib import pbkdf2_hmac, sha256
 import time
 
 VARIANTS = {"holdem": 2, "omaha": 4, "pineapple": 3, "early-pineapple": 3,
@@ -24,9 +24,9 @@ def rules_for(variant, options=None):
     if not isinstance(options, dict): raise ValueError("Rules must be an object")
     rules = dict(hole_cards=VARIANTS[variant], discard=None, reveal=False,
                  short_deck=False, exact_two=False, boards=1, seats=6,
-                 stack=1000, small_blind=5, big_blind=10, turn_seconds=0)
+                 stack=1000, small_blind=5, big_blind=10, turn_seconds=0, bot_count=0, bot_style="balanced")
     rules.update(PRESETS.get(variant, {}))
-    allowed = {"seats","stack","small_blind","big_blind","turn_seconds"}
+    allowed = {"seats","stack","small_blind","big_blind","turn_seconds","bot_count","bot_style"}
     if variant == "custom": allowed |= {"hole_cards","discard","reveal","short_deck","exact_two","boards"}
     if set(options)-allowed: raise ValueError("Unsupported option for variant")
     rules.update(options)
@@ -35,6 +35,10 @@ def rules_for(variant, options=None):
                            ("big_blind",2,200000)]:
         if type(rules[key]) is not int or not low <= rules[key] <= high:
             raise ValueError("Invalid "+key)
+    if type(rules["bot_count"]) is not int or not 0<=rules["bot_count"]<rules["seats"]:
+        raise ValueError("Bots must leave at least one human seat")
+    if rules["bot_style"] not in ("casual","balanced","aggressive"):
+        raise ValueError("Unknown bot style")
     if type(rules["turn_seconds"]) is not int or not (rules["turn_seconds"]==0 or 5<=rules["turn_seconds"]<=180):
         raise ValueError("Turn timer must be off or 5–180 seconds")
     if not rules["small_blind"] < rules["big_blind"] <= rules["stack"]:
@@ -131,6 +135,15 @@ class Table:
         self.version += 1
         return token
 
+    def populate_bots(self):
+        """Initial room creation only; restore never seeds additional bots."""
+        if self.players: raise ValueError("Bots can only be seeded in an empty room")
+        for i in range(self.rules["bot_count"]):
+            self.players.append(dict(name=["River","Ace","Scout","Sage","Bluff","Nova","Chip","Echo"][i],
+                token=token_urlsafe(24),chips=self.rules["stack"],hole=[],exposed=[],sitting_out=False,
+                folded=True,paid=0,street_paid=0,bot=True))
+            self.version+=1
+
     def player_control(self, token, command, message=None):
         i = self.seat(token)
         if i is None: raise ValueError("Invalid seat")
@@ -187,8 +200,11 @@ class Table:
     def start(self, token):
         if self.seat(token) is None: raise ValueError("Join first")
         if self.street not in ("waiting", "finished"): raise ValueError("Hand in progress")
-        active = {i for i,p in enumerate(self.players) if p["chips"] > 0 and not p.get("sitting_out",False)}
+        active = {i for i,p in enumerate(self.players) if (p["chips"] > 0 or p.get("bot")) and not p.get("sitting_out",False)}
         if len(active) < 2: raise ValueError("Need two funded seats")
+        for i in active:
+            p=self.players[i]
+            if p.get("bot") and p["chips"]==0:p["chips"]=self.rules["stack"]
         self.hand += 1
         self.version += 1
         self.seen.clear()
@@ -349,6 +365,8 @@ class Table:
     def reset_clock(self):
         self.turn_serial += 1
         seconds = self.rules.get("turn_seconds",0)
+        if self.turn is not None and self.players[self.turn].get("bot"):
+            seconds=.85
         self.turn_deadline = time.time()+seconds if seconds and self.turn is not None else None
 
     def expire(self, serial):
@@ -357,9 +375,41 @@ class Table:
         i=self.turn
         if i is None: return False
         p=self.players[i]
-        action=self.street if self.street in ("discard","reveal") else ("check" if p["street_paid"]>=self.bet else "fold")
-        self.act(p["token"],action,0,"timeout-"+str(serial),self.hand,timed_out=True)
+        if p.get("bot"):
+            action,amount=self.bot_choice(i)
+            self.act(p["token"],action,amount,"bot-"+str(serial),self.hand)
+        else:
+            action=self.street if self.street in ("discard","reveal") else ("check" if p["street_paid"]>=self.bet else "fold")
+            self.act(p["token"],action,0,"timeout-"+str(serial),self.hand,timed_out=True)
         return True
+
+    def bot_choice(self,i):
+        """Heuristic practice opponent; no access to opponents' hidden cards or deck."""
+        p=self.players[i]
+        hole=p["hole"]
+        values=[RANKS.index(c[0])+2 for c in hole]
+        if self.street=="discard":return "discard",min(range(len(hole)),key=lambda j:values[j])
+        if self.street=="reveal":return "reveal",min(range(len(hole)),key=lambda j:values[j])
+        # Stable draw for a given turn, including when re-executed on another worker.
+        seed=f'{p["token"]}:{self.hand}:{self.turn_serial}'
+        chance=int.from_bytes(sha256(seed.encode()).digest()[:4],"big")/2**32
+        style=self.rules.get("bot_style","balanced")
+        strength=(sum(values)/len(values)-2)/12
+        if len(set(values))<len(values):strength=max(strength,.72)
+        if len(self.board)>=3 and len(hole)+len(self.board)>=5:
+            category=best_rank(hole,self.board,self.variant,self.rules)[0]
+            strength=max(strength*.7,min(1,.30+.14*category))
+        owed=max(0,self.bet-p["street_paid"])
+        target=self.bet+self.min_raise
+        max_raise=p["chips"]+p["street_paid"]
+        risk=owed/max(1,p["chips"])
+        aggression={"casual":.06,"balanced":.20,"aggressive":.39}[style]
+        if owed and strength<.48 and risk>.12 and chance<(.45 if style!="casual" else .20):
+            return "fold",None
+        if (i not in self.acted and self.can_bet()-{i} and max_raise>=target
+                and chance<aggression*(.35+strength)):
+            return "raise",min(max_raise,target+(self.rules["big_blind"] if strength>.8 else 0))
+        return ("call" if owed else "check"),None
 
     def capture_frame(self, label):
         # Public frames never contain private cards or seat credentials.
@@ -392,6 +442,8 @@ class Table:
         data["seen"] = {tuple(key) for key in data["seen"]}
         table.__dict__.update(data)
         table.rules.setdefault("turn_seconds",0)
+        table.rules.setdefault("bot_count",0)
+        table.rules.setdefault("bot_style","balanced")
         for player in table.players: player.setdefault("sitting_out",False)
         return table
 
@@ -405,7 +457,7 @@ class Table:
         for i,p in enumerate(self.players):
             visible = i==seat or (showdown and not p["folded"])
             players.append(dict(name=p["name"],chips=p["chips"],paid=p["paid"],
-                                folded=p["folded"],sitting_out=p.get("sitting_out",False),hole=p["hole"][:] if visible else [],
+                                folded=p["folded"],bot=bool(p.get("bot")),sitting_out=p.get("sitting_out",False),hole=p["hole"][:] if visible else [],
                                 card_count=len(p["hole"]),street_paid=p["street_paid"],exposed=p.get("exposed",[])[:]))
         return dict(**self.summary(),players=players,seat=seat,board=self.board[:],board2=self.board2[:],button=self.button,
                     turn=self.turn,turn_deadline=self.turn_deadline,turn_serial=self.turn_serial,server_time=time.time(),hand=self.hand,version=self.version,bet=self.bet,min_raise=self.min_raise,

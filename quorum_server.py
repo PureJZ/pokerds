@@ -110,7 +110,11 @@ class QuorumGateway(Gateway):
     def expire(self,ident,record,revision):
         deadline=record["snapshot"].get("turn_deadline")
         if deadline is None or deadline>time.time():return record,revision
-        try:self.apply(ident,"timeout",{"serial":record["snapshot"]["turn_serial"]},record,revision)
+        try:
+            code,_=self.apply(ident,"timeout",{"serial":record["snapshot"]["turn_serial"]},record,revision)
+            if code==200:
+                actor=record["snapshot"]["turn"]
+                self.count("bot_tick_responses" if actor is not None and record["snapshot"]["players"][actor].get("bot") else "timeout_tick_responses")
         except APIError as e:
             if e.status!=409:raise
         return self.store.get(ident)

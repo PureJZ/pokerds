@@ -172,6 +172,8 @@ class Worker:
                         raise APIError(409, "Table ID exists")
                     table=Table(ident,name.strip(),data.get("variant"),data.get("rules"),data.get("password"),data.get("unlisted",False))
                     seed=data.get("_tournament_seed")
+                    if seed is not None and table.rules["bot_count"]:raise APIError(400,"Tournament seed cannot include practice bots")
+                    table.populate_bots()
                     tokens=[]
                     if seed is not None:
                         if not isinstance(seed,list) or not 2<=len(seed)<=table.rules["seats"]:
@@ -328,7 +330,9 @@ class Gateway:
                 self.persist(ident,entry.owner,body["snapshot"])
                 entry.snapshot=body["snapshot"]
                 self.replicate(ident,entry,previous)
-                self.count("timeouts")
+                actor=previous.get("turn")
+                self.count("bot_actions" if actor is not None and previous["players"][actor].get("bot") else "timeouts")
+                self.note_activity(entry)
                 self.count("commits")
                 entry.changed.notify_all()
                 return True
