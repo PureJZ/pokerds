@@ -1,7 +1,7 @@
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
-from server import Gateway,Worker,Handler,APIError
+from server import Gateway,Worker,Handler,APIError,Unreachable
 
 
 class ClusterTests(unittest.TestCase):
@@ -62,6 +62,24 @@ class ClusterTests(unittest.TestCase):
         self.nodes[owner][0].server_close()
         with self.assertRaises(APIError) as e:self.call(g,"GET",path)
         self.assertEqual(e.exception.status,503)
+
+    def test_lost_response_rolls_back_before_retry(self):
+        g=Gateway(self.urls,1)
+        path,tokens,state=self.make_hand(g)
+        owner=state["worker"]
+        rpc=g.rpc
+        def lose_reply(worker,route,data=None):
+            reply=rpc(worker,route,data)
+            if worker==owner and route.endswith("/action"):
+                raise Unreachable()
+            return reply
+        g.rpc=lose_reply
+        data=dict(token=tokens[state["turn"]],action="call",request_id="uncertain",hand=state["hand"])
+        after=self.call(g,"POST",path+"/action",data)
+        self.assertNotEqual(after["worker"],owner)
+        self.assertEqual(after["version"],state["version"]+1)
+        self.assertEqual(after["pot"],20)
+        self.assertEqual(sum(p["chips"] for p in after["players"])+after["pot"],2000)
 
     def test_unlisted(self):
         g=Gateway(self.urls)

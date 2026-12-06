@@ -115,6 +115,7 @@ class Entry:
         self.owner = owner
         self.lock = threading.RLock()
         self.lost = False
+        self.needs_restore = False
         self.update(reply)
 
     def update(self, reply):
@@ -227,6 +228,7 @@ class Gateway:
             except Unreachable:
                 continue
             entry.owner=owner
+            entry.needs_restore=False
             self.count("failovers")
             return
         raise APIError(503,"No replacement worker available")
@@ -235,13 +237,17 @@ class Gateway:
         with entry.lock:
             if entry.lost:
                 raise APIError(503,"Table unavailable; no recovery copy")
+            if entry.needs_restore:
+                self.recover(ident,entry)
             try:
                 code,reply=self.execute(entry.owner,ident,action,payload)
             except Unreachable:
+                entry.needs_restore=True
                 self.recover(ident,entry)
                 try:
                     code,reply=self.execute(entry.owner,ident,action,payload)
                 except Unreachable as e:
+                    entry.needs_restore=True
                     raise APIError(503,"Replacement worker unavailable") from e
             if action=="view":
                 return code,self.decorate(reply,entry)

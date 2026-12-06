@@ -21,5 +21,6 @@ jobs:
             sleep 1
           done
           python3 browser_smoke.py
+          python3 benchmark.py --tables 4 --hands 2 --concurrency 2
       - if: failure()
         run: cat /tmp/pokerds.log || true
