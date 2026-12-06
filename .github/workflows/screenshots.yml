@@ -1,0 +1,27 @@
+name: Capture actual PokerDS site
+on: [push]
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: |
+          mkdir -p screenshots
+          python3 launch_cluster.py --workers 3 > /tmp/poker.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/api/config; then break; fi
+            sleep 1
+          done
+          python3 capture_site.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: actual-site-screenshots
+          path: screenshots/
