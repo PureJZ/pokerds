@@ -1,5 +1,5 @@
 import unittest
-from poker import Table, rank5, best_rank
+from poker import Table, rank5, best_rank, hand_label, rules_for
 
 
 class PokerTests(unittest.TestCase):
@@ -23,6 +23,37 @@ class PokerTests(unittest.TestCase):
         self.assertEqual(self.t.view()["players"][0]["hole"],[])
         self.assertNotIn("deck",self.t.view())
         self.assertNotIn("token",self.t.view()["players"][0])
+
+    def test_private_hand_labels(self):
+        t=self.t
+        t.players[0]["hole"]=["As","Ad"]
+        t.players[1]["hole"]=["Ks","Kd"]
+        self.assertEqual(t.view(self.tokens[0])["your_hand"],["Pocket pair (hole cards only)"])
+        self.assertEqual(t.view()["your_hand"],[])
+        self.assertNotIn("hand_label",t.view(self.tokens[0])["players"][1])
+        t.board=["Ah","7c","2d"]
+        self.assertEqual(t.view(self.tokens[0])["your_hand"],["Three of a kind"])
+        self.assertEqual(t.view(self.tokens[1])["your_hand"],["One pair"])
+        self.assertEqual(hand_label(["As","Ks"],["Qs","Js","Ts"],"holdem",rules_for("holdem")),"Royal flush")
+        self.assertEqual(hand_label(["2d","3c","4d","5c"],["As","Ks","Qs","Js","Ts"],"omaha",rules_for("omaha")),"High card")
+        self.assertEqual(hand_label(["Ah","Kh"],["Qh","Jh","9h"],"shortdeck",rules_for("shortdeck")),"Flush")
+        d=Table("d","double","doubleboard")
+        token=d.join("a")
+        d.players[0]["hole"]=["As","Ad"]
+        d.board=["Ah","7c","2d"];d.board2=["7h","7s","9c"]
+        self.assertEqual(d.view(token)["your_hand"],["Three of a kind","Two pair"])
+
+    def test_action_details_and_restore(self):
+        i=self.t.turn
+        self.action("call")
+        record=self.t.view()["players"][i]["last_action"]
+        self.assertEqual(record["action"],"call")
+        self.assertEqual(record["paid"],5)
+        self.assertEqual(record["street"],"preflop")
+        self.assertEqual(Table.restore(self.t.snapshot()).view()["players"][i]["last_action"],record)
+        self.assertNotIn("hole",record)
+        self.action("check")
+        self.assertEqual(self.t.view()["players"][i]["last_action"],record)
 
     def test_call_check_showdown(self):
         self.action("call")

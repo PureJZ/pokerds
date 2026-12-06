@@ -42,3 +42,7 @@ Measure actions/s, p95 latency and the size of snapshot payloads. Mirror byte co
 ## Next steps (one change at a time)
 
 Measure one vs multiple workers, then snapshot-copy overhead and recovery. Only add per-table worker locks or delta replication if an observed bottleneck motivates it. Preserve the baseline for comparison.
+
+### Player feedback
+
+The game displays the authenticated player's current hand category (a hole-card preview before a five-card hand is possible; separate labels for double-board games), using the existing authoritative evaluator. Each seat shows its latest public action, including called chips, raise-to amounts and all-in or timeout indicators. The recent-action feed identifies bots and betting streets. No hidden opponent hand strengths are sent to clients. Card nodes remain stable across updates.

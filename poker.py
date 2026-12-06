@@ -87,6 +87,27 @@ def best_rank(hole, board, variant, rules=None):
     return max(rank5(c,rules["short_deck"]) for c in combinations(hole+board,5))
 
 
+def hand_label(hole, board, variant, rules):
+    """Describe the best currently available hand, without predicting future cards."""
+    if not hole:
+        return None
+    if (rules["exact_two"] and (len(hole)<2 or len(board)<3)) or len(hole)+len(board)<5:
+        counts=Counter(c[0] for c in hole)
+        pairs=sum(n>=2 for n in counts.values())
+        if max(counts.values())>=3:
+            preview="Three matching ranks" if max(counts.values())==3 else "Four matching ranks"
+        elif pairs>=2:preview="Two pairs"
+        elif pairs:preview="Pocket pair"
+        else:preview="Unpaired"
+        return preview+" (hole cards only)"
+    rank=best_rank(hole,board,variant,rules)
+    names=["High card","One pair","Two pair","Three of a kind","Straight",
+           "Full house" if rules["short_deck"] else "Flush",
+           "Flush" if rules["short_deck"] else "Full house","Four of a kind","Straight flush"]
+    if rank==(8,14):return "Royal flush"
+    return names[rank[0]]
+
+
 class Table:
     def __init__(self, table_id, name, variant, options=None, password=None, unlisted=False):
         if variant not in VARIANTS: raise ValueError("Unknown variant")
@@ -242,6 +263,8 @@ class Table:
         if turn_serial is not None and turn_serial != self.turn_serial: raise ValueError("Stale turn")
         if i != self.turn or self.street in ("waiting", "finished"): raise ValueError("Not your turn")
         p = self.players[i]
+        action_street = self.street
+        paid_before, chips_before = p["paid"], p["chips"]
         if self.street == "discard":
             if action != "discard" or type(amount) is not int or not 0 <= amount < len(p["hole"]):
                 raise ValueError("Choose a card index")
@@ -290,7 +313,10 @@ class Table:
             else: raise ValueError("Unknown action")
             self.acted.add(i)
             self.progress(i)
-        self.history.append(dict(seat=i, action=action, amount=amount if action=="raise" else None, timed_out=timed_out))
+        paid_now=p["paid"]-paid_before
+        self.history.append(dict(seat=i, action=action, amount=amount if action=="raise" else None,
+                                 paid=paid_now, all_in=paid_now>0 and paid_now==chips_before,
+                                 street=action_street, timed_out=timed_out))
         self.seen.add(key)
         self.version += 1
         self.reset_clock()
@@ -454,12 +480,21 @@ class Table:
         seat = self.seat(token) if token else None
         showdown = self.street == "finished" and len(self.live())>1
         players = []
+        latest={a["seat"]:a for a in self.history}
         for i,p in enumerate(self.players):
             visible = i==seat or (showdown and not p["folded"])
             players.append(dict(name=p["name"],chips=p["chips"],paid=p["paid"],
                                 folded=p["folded"],bot=bool(p.get("bot")),sitting_out=p.get("sitting_out",False),hole=p["hole"][:] if visible else [],
-                                card_count=len(p["hole"]),street_paid=p["street_paid"],exposed=p.get("exposed",[])[:]))
-        return dict(**self.summary(),players=players,seat=seat,board=self.board[:],board2=self.board2[:],button=self.button,
+                                card_count=len(p["hole"]),street_paid=p["street_paid"],exposed=p.get("exposed",[])[:],
+                                last_action=deepcopy(latest.get(i))))
+        # Only the authenticated player receives a hand description. No inference
+        # about hidden opponent cards is added to public/spectator views.
+        your_hand=[]
+        if seat is not None and self.players[seat]["hole"]:
+            hole=self.players[seat]["hole"]
+            boards=[self.board,self.board2] if self.rules["boards"]==2 else [self.board]
+            your_hand=[hand_label(hole,b,self.variant,self.rules) for b in boards]
+        return dict(**self.summary(),players=players,seat=seat,your_hand=your_hand,board=self.board[:],board2=self.board2[:],button=self.button,
                     turn=self.turn,turn_deadline=self.turn_deadline,turn_serial=self.turn_serial,server_time=time.time(),hand=self.hand,version=self.version,bet=self.bet,min_raise=self.min_raise,
                     pot=sum(p["paid"] for p in self.players) if self.street!="finished" else 0,
                     result=self.result[:],history=self.history[-20:],chat=deepcopy(self.chat),hand_archive=deepcopy(self.hand_archive),can_raise=seat is not None and seat not in self.acted and len(self.can_bet()-{seat})>0)

@@ -31,6 +31,7 @@ def main():
         expect(alice.locator("#seats .seat")).to_have_count(2)
         alice.locator("#start").click()
         expect(alice.locator("#seats .me .card")).to_have_count(2)
+        expect(alice.locator("#handLabel")).to_contain_text("hole cards only")
         expect(bob.locator("#seats .me .card")).to_have_count(2)
         expect(alice.locator("#seats .seat:not(.me) .card.back")).to_have_count(2)
         expect(bob.locator("#seats .seat:not(.me) .card.back")).to_have_count(2)
@@ -67,6 +68,8 @@ def main():
         expect(alice.locator("#seats")).to_contain_text("Bot")
         alice.locator("#start").click()
         expect(alice.locator('[data-act="fold"]')).to_be_enabled(timeout=12000)
+        expect(alice.locator("#seats .seat:not(.me) .last-action")).to_have_text(__import__("re").compile(r"Called|Raised to|Checked"))
+        expect(alice.locator("#handLabel")).not_to_be_empty()
         alice.locator('[data-act="fold"]').click()
         expect(alice.locator("#result")).not_to_be_empty()
         assert not errors,errors
