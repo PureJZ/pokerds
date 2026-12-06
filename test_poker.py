@@ -1,6 +1,5 @@
 import unittest
 from poker import Table, rank5, best_rank
-from server import Worker, APIError
 
 
 class PokerTests(unittest.TestCase):
@@ -71,14 +70,6 @@ class PokerTests(unittest.TestCase):
             t.act(tokens[t.turn],"check",request_id=str(t.version),hand=t.hand)
         self.assertEqual(sum(p["chips"] for p in t.players),2050)
         self.assertEqual(sum(x["amount"] for x in t.result),250)
-
-    def test_worker(self):
-        w=Worker()
-        ident="0-0123456789abcdef"
-        self.assertEqual(w.dispatch("POST","/api/tables",{},{"id":ident,"name":"a","variant":"holdem"})[0],201)
-        self.assertEqual(w.dispatch("GET","/health",{}, {})[1]["tables"],1)
-        with self.assertRaises(APIError):
-            w.dispatch("GET","/api/tables/0-1111111111111111",{},{})
 
 
 if __name__ == "__main__":

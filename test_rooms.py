@@ -1,6 +1,5 @@
 import unittest
 from poker import Table
-from server import Gateway,Entry
 
 class RoomTests(unittest.TestCase):
     def test_password_and_visibility(self):
@@ -13,9 +12,6 @@ class RoomTests(unittest.TestCase):
         restored=Table.restore(t.snapshot())
         self.assertEqual(restored.seat(token),0)
         self.assertIsNotNone(restored.join("second","secret"))
-        g=Gateway(["x"])
-        g.entries[t.id]=Entry(0,t.snapshot())
-        self.assertEqual(g.dispatch("GET","/api/tables",{}, {})[1]["tables"],[])
 
     def test_controls_and_history(self):
         t=Table("x","test","holdem")

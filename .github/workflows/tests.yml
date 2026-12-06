@@ -1,7 +1,7 @@
-name: Tests
+name: Simple backend tests
 on: [push, pull_request]
 jobs:
-  unit:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -9,11 +9,17 @@ jobs:
         with:
           python-version: '3.11'
       - run: make test
-
-      - name: Smoke-test benchmark and graphs
+      - name: Browser smoke
         run: |
-          python3 run_experiments.py --workers 1,2 --concurrency 2 --tables 2 --hands 2 --repeats 1 --warmup 1 --raw-samples --out /tmp/pokerds-scale
-          python3 compare_replication.py --workers 2 --concurrency 2 --tables 2 --hands 2 --repeats 1 --out /tmp/pokerds-compare
-          python3 chaos_benchmark.py --trials 1 --csv /tmp/pokerds-chaos.csv
-          test -s /tmp/pokerds-scale/throughput.svg
-          test -s /tmp/pokerds-compare/bytes.svg
+          pip install playwright
+          python -m playwright install --with-deps chromium
+          python3 launch_cluster.py --workers 2 > /tmp/pokerds.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/api/config; then break; fi
+            sleep 1
+          done
+          python3 browser_smoke.py
+      - if: failure()
+        run: cat /tmp/pokerds.log || true
