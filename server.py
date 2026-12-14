@@ -1,4 +1,3 @@
-"""PokerDS teaching baseline: one gateway, stateful workers, optional mirror."""
 import argparse
 import hmac
 import json
@@ -47,8 +46,15 @@ class Worker:
     def __init__(self, shared_secret=None):
         self.tables = {}
         self.lock = threading.Lock()
-        self.shared_secret = shared_secret
+        self.shared_secret = shared_secret          
 
+    #runs under one lock and the worker handles one request at a time 
+    """
+    creates - builds a new table and add bots 
+    restore - rebuilds a table from a snapshot 
+    view - returns the state seen by that token 
+    join, start, action, control, tick - functions of the game 
+    """
     def dispatch(self, method, path, query, data):
         with self.lock:
             if method == "GET" and path == "/health":
@@ -255,6 +261,7 @@ class Gateway:
                 self.record(entry,reply)
             return code,self.decorate(reply["result"],entry)
 
+    #dispatch for gateway - the public router - decides where the request goes
     def dispatch(self, method, path, query, data):
         if method=="GET" and path=="/api/config":
             return 200,{"public_url":self.public_url,"retry_receipts":False}

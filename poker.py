@@ -1,4 +1,3 @@
-"""Authoritative, transport-independent poker state machine."""
 from collections import Counter
 from copy import deepcopy
 from itertools import combinations
@@ -6,8 +5,11 @@ from secrets import token_urlsafe, SystemRandom, token_hex, compare_digest
 from hashlib import pbkdf2_hmac, sha256
 import time
 
+# Game types we support, with the number of hole cards each one deals.
 VARIANTS = {"holdem": 2, "omaha": 4, "pineapple": 3, "early-pineapple": 3,
             "shortdeck": 2, "competition": 3, "doubleboard": 2, "custom": 2}
+
+# What makes each variant different from plain hold'em.
 PRESETS = {
     "pineapple": {"discard": "flop"},
     "early-pineapple": {"discard": "preflop"},
@@ -18,6 +20,8 @@ PRESETS = {
 }
 
 
+# Build the full rule set for a room: defaults, then the variant's preset,
+# then the user's options. Anything invalid raises ValueError.
 def rules_for(variant, options=None):
     if variant not in VARIANTS: raise ValueError("Unknown variant")
     options = {} if options is None else options
@@ -26,6 +30,7 @@ def rules_for(variant, options=None):
                  short_deck=False, exact_two=False, boards=1, seats=6,
                  stack=1000, small_blind=5, big_blind=10, turn_seconds=0, bot_count=0, bot_style="balanced")
     rules.update(PRESETS.get(variant, {}))
+    # Only custom games may change the game mechanics themselves.
     allowed = {"seats","stack","small_blind","big_blind","turn_seconds","bot_count","bot_style"}
     if variant == "custom": allowed |= {"hole_cards","discard","reveal","short_deck","exact_two","boards"}
     if set(options)-allowed: raise ValueError("Unsupported option for variant")
@@ -50,6 +55,8 @@ def rules_for(variant, options=None):
     for k in ("reveal","short_deck","exact_two"):
         if type(rules[k]) is not bool: raise ValueError("Invalid "+k)
     if rules["reveal"] and not rules["discard"]: raise ValueError("Reveal requires discard")
+    # Make sure a full table can't run out of cards. The 8 per board covers
+    # the five community cards plus three burns.
     deck_size = 36 if rules["short_deck"] else 52
     if rules["seats"]*rules["hole_cards"]+rules["boards"]*8 > deck_size:
         raise ValueError("Too many seats/cards for deck")
@@ -60,17 +67,22 @@ SUITS = "cdhs"
 STREETS = ("preflop", "flop", "turn", "river")
 
 
+# Score a five-card hand as a tuple, so two hands compare with < and >.
+# The first number is the category, the rest break ties.
 def rank5(cards, short_deck=False):
     vals = sorted((RANKS.index(c[0]) + 2 for c in cards), reverse=True)
     counts = Counter(vals)
     groups = sorted(((n, v) for v, n in counts.items()), reverse=True)
     unique = sorted(counts)
+    # A-2-3-4-5 is a straight where the ace counts low.
     straight = 5 if unique == [2, 3, 4, 5, 14] else (
         unique[-1] if len(unique) == 5 and unique[-1]-unique[0] == 4 else 0)
+    # In short deck the low straight is A-6-7-8-9 instead.
     if short_deck and unique == [6,7,8,9,14]: straight = 9
     flush = len({c[1] for c in cards}) == 1
     if flush and straight: return (8, straight)
     if groups[0][0] == 4: return (7, groups[0][1], groups[1][1])
+    # Short deck makes flushes harder, so a flush beats a full house.
     if groups[0][0] == 3 and groups[1][0] == 2: return (5 if short_deck else 6, groups[0][1], groups[1][1])
     if flush: return (6 if short_deck else 5, *vals)
     if straight: return (4, straight)
@@ -80,8 +92,10 @@ def rank5(cards, short_deck=False):
     return (0, *vals)
 
 
+# The best five-card hand a player can make.
 def best_rank(hole, board, variant, rules=None):
     rules = rules or rules_for(variant)
+    # Omaha rule: exactly two from your hand and three from the board.
     if rules["exact_two"]:
         return max(rank5(h+b,rules["short_deck"]) for h in combinations(hole,2) for b in combinations(board,3))
     return max(rank5(c,rules["short_deck"]) for c in combinations(hole+board,5))
@@ -91,6 +105,7 @@ def hand_label(hole, board, variant, rules):
     """Describe the best currently available hand, without predicting future cards."""
     if not hole:
         return None
+    # Too few cards for a real hand yet, so just describe the hole cards.
     if (rules["exact_two"] and (len(hole)<2 or len(board)<3)) or len(hole)+len(board)<5:
         counts=Counter(c[0] for c in hole)
         pairs=sum(n>=2 for n in counts.values())
@@ -108,6 +123,9 @@ def hand_label(hole, board, variant, rules):
     return names[rank[0]]
 
 
+# One poker room: the players, the cards and the state of the current hand.
+# Streets go waiting -> preflop -> flop -> turn -> river -> finished,
+# with discard/reveal steps in between for the variants that use them.
 class Table:
     def __init__(self, table_id, name, variant, options=None, password=None, unlisted=False):
         if variant not in VARIANTS: raise ValueError("Unknown variant")
@@ -142,9 +160,11 @@ class Table:
         self.result = []
         self.seen = set()
 
+    # We only ever store the salted hash, never the password.
     def hash_password(self, password):
         return pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(self.password_salt),120000).hex()
 
+    # Seat a new player. The returned token is how they prove it's their seat.
     def join(self, name, password=None):
         if self.password_hash and (not isinstance(password,str) or len(password)>100 or not compare_digest(self.hash_password(password),self.password_hash)):
             raise ValueError("Incorrect room password")
@@ -165,6 +185,7 @@ class Table:
                 folded=True,paid=0,street_paid=0,bot=True))
             self.version+=1
 
+    # Things a player can do that aren't poker moves: chat, sit out, rebuy, leave.
     def player_control(self, token, command, message=None):
         i = self.seat(token)
         if i is None: raise ValueError("Invalid seat")
@@ -183,6 +204,8 @@ class Table:
         elif command == "leave":
             if self.street not in ("waiting","finished"):
                 raise ValueError("Leave after the current hand")
+            # Removing a player shifts seat numbers, so shift the button to match
+            # and clear anything from the last hand that refers to seats.
             self.players.pop(i)
             if i<=self.button: self.button-=1
             self.history = []
@@ -199,18 +222,22 @@ class Table:
     def seat(self, token):
         return next((i for i,p in enumerate(self.players) if p["token"] == token), None)
 
+    # The next seat clockwise from after that's in eligible.
     def next_in(self, after, eligible):
         for step in range(1, len(self.players)+1):
             i = (after+step) % len(self.players)
             if i in eligible: return i
         return None
 
+    # Seats still in the hand (all-in players count).
     def live(self):
         return {i for i,p in enumerate(self.players) if not p["folded"]}
 
+    # Seats that are in the hand and still have chips to bet.
     def can_bet(self):
         return {i for i in self.live() if self.players[i]["chips"] > 0}
 
+    # Move chips into the pot. Paying more than you have just puts you all-in.
     def pay(self, i, amount):
         p = self.players[i]
         amount = min(amount, p["chips"])
@@ -218,6 +245,7 @@ class Table:
         p["paid"] += amount
         p["street_paid"] += amount
 
+    # Deal a new hand.
     def start(self, token):
         if self.seat(token) is None: raise ValueError("Join first")
         if self.street not in ("waiting", "finished"): raise ValueError("Hand in progress")
@@ -225,6 +253,7 @@ class Table:
         if len(active) < 2: raise ValueError("Need two funded seats")
         for i in active:
             p=self.players[i]
+            # Busted bots top themselves up.
             if p.get("bot") and p["chips"]==0:p["chips"]=self.rules["stack"]
         self.hand += 1
         self.version += 1
@@ -239,6 +268,7 @@ class Table:
         for i,p in enumerate(self.players):
             p.update(hole=[self.deck.pop() for _ in range(self.rules["hole_cards"])] if i in active else [],
                      folded=i not in active, paid=0, street_paid=0, exposed=[])
+        # Heads-up is special: the button posts the small blind.
         sb = self.button if len(active) == 2 else self.next_in(self.button, active)
         bb = self.next_in(sb, active)
         self.pay(sb, self.rules["small_blind"])
@@ -251,6 +281,7 @@ class Table:
         self.capture_frame("deal")
         self.archive_if_finished()
 
+    # Apply one move from the player whose turn it is.
     def act(self, token, action, amount=None, request_id=None, hand=None, timed_out=False, turn_serial=None):
         i = self.seat(token)
         if i is None: raise ValueError("Invalid seat")
@@ -258,6 +289,7 @@ class Table:
             raise ValueError("Request ID required")
         if request_id.startswith("timeout-") and not timed_out: raise ValueError("Reserved request ID")
         if hand != self.hand: raise ValueError("Stale hand")
+        # A retried request is ignored, so a bet is never applied twice.
         key = (i, request_id)
         if key in self.seen: return
         if turn_serial is not None and turn_serial != self.turn_serial: raise ValueError("Stale turn")
@@ -294,12 +326,15 @@ class Table:
             elif action == "call":
                 self.pay(i, owed)
                 self.pending.remove(i)
+            # `amount` is the total to raise to, not the extra on top.
             elif action == "raise":
                 if type(amount) is not int or amount <= self.bet:
                     raise ValueError("Raise must exceed current bet")
                 if amount-p["street_paid"] > p["chips"]: raise ValueError("Insufficient chips")
                 if not (self.can_bet()-{i}): raise ValueError("No opponent can respond")
                 if i in self.acted: raise ValueError("Short all-in did not reopen betting")
+                # An all-in for less than a full raise is allowed, but it doesn't
+                # let players who already acted raise again.
                 increment = amount-self.bet
                 full = increment >= self.min_raise
                 if not full and amount-p["street_paid"] != p["chips"]:
@@ -323,6 +358,8 @@ class Table:
         self.capture_frame(("timeout: " if timed_out else "")+action)
         self.archive_if_finished()
 
+    # After a move, decide what's next: another turn, the next street,
+    # or the end of the hand. `pending` is who still has to act.
     def progress(self, after):
         if len(self.live()) == 1:
             self.finish()
@@ -342,11 +379,13 @@ class Table:
         else:
             self.advance(self.street)
 
+    # Deal the next street and open a fresh betting round.
     def advance(self, street):
         if street == "river":
             self.finish()
             return
         self.street = STREETS[STREETS.index(street)+1]
+        # Burn a card first.
         self.deck.pop()
         self.board.extend(self.deck.pop() for _ in range(3 if self.street == "flop" else 1))
         if self.rules["boards"] == 2:
@@ -358,11 +397,14 @@ class Table:
         self.pending = self.can_bet()
         self.progress(self.button)
 
+    # End the hand and pay out.
     def finish(self):
         live = self.live()
         boards = [self.board,self.board2] if self.rules["boards"]==2 else [self.board]
         scores = [{i: best_rank(self.players[i]["hole"], board, self.variant, self.rules) for i in live}
                   for board in boards] if len(live)>1 else [{}]
+        # Side pots: each distinct amount paid in marks a new layer of the pot,
+        # and you can only win the layers you paid into.
         levels = sorted({p["paid"] for p in self.players if p["paid"]})
         last = 0
         awards = Counter()
@@ -377,6 +419,8 @@ class Table:
             if len(eligible)==1:
                 awards[next(iter(eligible))] += pot
                 continue
+            # With two boards each gets half. Odd chips go to the first board,
+            # then to winners in order starting left of the button.
             base, odd = divmod(pot,len(scores))
             for board_index, ranking in enumerate(scores):
                 winners = {i for i in eligible if ranking[i]==max(ranking[j] for j in eligible)}
@@ -388,6 +432,7 @@ class Table:
         self.street, self.turn = "finished", None
         self.pending.clear()
 
+    # Start the timer for the new turn. Bots get a short pause so they feel less instant.
     def reset_clock(self):
         self.turn_serial += 1
         seconds = self.rules.get("turn_seconds",0)
@@ -395,6 +440,8 @@ class Table:
             seconds=.85
         self.turn_deadline = time.time()+seconds if seconds and self.turn is not None else None
 
+    # Called when a timer runs out: bots make their move, humans check or fold.
+    # The serial stops an old timer from acting on a newer turn.
     def expire(self, serial):
         if self.turn_deadline is None or time.time()<self.turn_deadline or serial!=self.turn_serial:
             return False
@@ -445,6 +492,7 @@ class Table:
             exposed=p.get("exposed",[])[:]) for p in self.players]))
         self.replay=self.replay[-24:]
 
+    # Keep the last five finished hands for replay.
     def archive_if_finished(self):
         if self.street != "finished": return
         self.hand_archive.append(dict(hand=self.hand,board=self.board[:],board2=self.board2[:],
@@ -459,6 +507,7 @@ class Table:
         data["seen"] = sorted([list(key) for key in self.seen])
         return data
 
+    # The reverse of snapshot(). The setdefault calls let older snapshots load.
     @classmethod
     def restore(cls, snapshot):
         data = deepcopy(snapshot)
@@ -473,15 +522,18 @@ class Table:
         for player in table.players: player.setdefault("sitting_out",False)
         return table
 
+    # Public room info, safe to show in the lobby.
     def summary(self):
         return dict(id=self.id, name=self.name, variant=self.variant, seats=len(self.players), street=self.street, rules=deepcopy(self.rules),unlisted=self.unlisted,locked=bool(self.password_hash))
 
+    # The table as one particular person is allowed to see it.
     def view(self, token=None):
         seat = self.seat(token) if token else None
         showdown = self.street == "finished" and len(self.live())>1
         players = []
         latest={a["seat"]:a for a in self.history}
         for i,p in enumerate(self.players):
+            # You see your own cards, plus everyone still in at showdown.
             visible = i==seat or (showdown and not p["folded"])
             players.append(dict(name=p["name"],chips=p["chips"],paid=p["paid"],
                                 folded=p["folded"],bot=bool(p.get("bot")),sitting_out=p.get("sitting_out",False),hole=p["hole"][:] if visible else [],
