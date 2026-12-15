@@ -62,16 +62,27 @@ function showInvite(){if(!room)return;const origin=shareOrigin();const link=orig
 async function copyText(value,button){if(!value)return;try{if(navigator.clipboard&&window.isSecureContext)await navigator.clipboard.writeText(value);else{const input=document.createElement("textarea");input.value=value;input.style.position="fixed";input.style.opacity="0";document.body.append(input);input.select();const ok=document.execCommand("copy");input.remove();if(!ok)throw Error("copy")}button.textContent="Copied!"}catch(e){window.prompt("Copy this text:",value)}}
 const token=()=>room&&sessionStorage.getItem("seat:"+room);
 function error(message){$("error").textContent=message||""}
+let bases=[""],baseAt=0;
 async function api(path,data){
  const body=data===undefined?undefined:JSON.stringify(data);
  const opts=body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body};
  const retryable=retryReceipts&&data!==undefined&&!!data.request_id;
+ // Backup gateway: GETs and retry-safe actions try every gateway; other POSTs only move on
+ // when a gateway says it is a standby (so it certainly did not process the request).
+ const safe=data===undefined||retryable;
  for(let n=0;n<(retryable?3:1);n++){
-   try{
-     const res=await fetch("/api/"+path,opts);
-     if(retryable&&[502,503,504].includes(res.status)&&n<2){await new Promise(r=>setTimeout(r,300*(n+1)));continue}
-     const json=await res.json();if(!res.ok)throw Object.assign(Error(json.error||"Request failed"),{status:res.status});return json;
-   }catch(e){if(!retryable||e.status||n===2)throw e;await new Promise(r=>setTimeout(r,300*(n+1)))}
+   let res=null,json=null,netErr=null;
+   for(let k=0;k<bases.length;k++){
+     const i=(baseAt+k)%bases.length;
+     try{res=await fetch(bases[i]+"/api/"+path,opts)}catch(e){netErr=e;baseAt=(i+1)%bases.length;if(!safe)break;continue}
+     json=await res.json().catch(()=>({}));
+     if(res.status===503&&json.standby&&bases.length>1){baseAt=(i+1)%bases.length;res=null;continue}
+     baseAt=i;break;
+   }
+   if(!res){if(!retryable||n===2)throw netErr||Object.assign(Error("No gateway available"),{status:503});await new Promise(r=>setTimeout(r,300*(n+1)));continue}
+   if(retryable&&[502,503,504].includes(res.status)&&n<2){await new Promise(r=>setTimeout(r,300*(n+1)));continue}
+   if(!res.ok)throw Object.assign(Error(json.error||"Request failed"),{status:res.status});
+   return json;
  }
 }
 function el(tag,text,cls){const node=document.createElement(tag);node.textContent=text||"";if(cls)node.className=cls;return node}
@@ -167,7 +178,7 @@ function navigate(){const id=roomFrom(location.href);if(id!==room){if(busy){hist
 window.addEventListener("popstate",navigate);
 window.addEventListener("hashchange",navigate);
 const initial=roomFrom(location.href);if(initial)selectRoom(initial,"replace");
-api("config").then(c=>{publicURL=c.public_url;quorumMode=c.mode==="quorum";retryReceipts=quorumMode||!!c.retry_receipts;showInvite()}).catch(()=>{});
+api("config").then(c=>{for(const u of c.failover||[])if(!bases.includes(u))bases.push(u);publicURL=c.public_url;quorumMode=c.mode==="quorum";retryReceipts=quorumMode||!!c.retry_receipts;showInvite()}).catch(()=>{});
 refresh();setInterval(updateClock,200);setInterval(()=>{if(!room||!streamLive)refresh()},750);
 // A low-rate direct probe detects worker failure even during idle gameplay.
 setInterval(()=>{if(room&&streamLive)refresh()},3000);

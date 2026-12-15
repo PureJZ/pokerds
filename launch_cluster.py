@@ -15,6 +15,7 @@ def main():
     p.add_argument("--replicas",type=int,choices=[0,1],default=1)
     p.add_argument("--port",type=int,default=8080)
     p.add_argument("--worker-port",type=int,default=9001)
+    p.add_argument("--no-backup",action="store_true",help="Do not start a standby gateway")
     a=p.parse_args()
     if not 1<=a.workers<=16:p.error("Choose 1–16 workers")
     env=dict(os.environ)
@@ -42,10 +43,23 @@ def main():
             ready(url+"/health",proc)
             urls.append(url)
             print(f"Worker {i}: PID {proc.pid}",flush=True)
-        proc=spawn(["gateway","--port",str(a.port),"--workers",",".join(urls),"--replicas",str(a.replicas)])
-        ready(f"http://127.0.0.1:{a.port}/api/config",proc)
-        print(f"Open http://localhost:{a.port}",flush=True)
+        gw=["--workers",",".join(urls),"--replicas",str(a.replicas)]
+        primary=f"http://127.0.0.1:{a.port}"
+        if a.no_backup:
+            proc=spawn(["gateway","--port",str(a.port),*gw])
+        else:
+            # Backup gateway on the next port; the pair replicate to each other.
+            backup=f"http://127.0.0.1:{a.port+1}"
+            bproc=spawn(["gateway","--port",str(a.port+1),"--standby","--peer",primary,"--peer-public",f"http://localhost:{a.port}",*gw])
+            ready(backup+"/api/config",bproc)
+            print(f"Backup gateway: PID {bproc.pid}",flush=True)
+            proc=spawn(["gateway","--port",str(a.port),"--peer",backup,"--peer-public",f"http://localhost:{a.port+1}",*gw])
+        ready(primary+"/api/config",proc)
+        print(f"Gateway: PID {proc.pid}",flush=True)
+        print(f"Open http://localhost:{a.port}"+("" if a.no_backup else f" (backup gateway: http://localhost:{a.port+1})"),flush=True)
         proc.wait()
+        # Keep the cluster up for the backup gateway if the primary dies.
+        while not a.no_backup and bproc.poll() is None:time.sleep(.5)
     except KeyboardInterrupt:pass
     finally:
         for proc in children:
