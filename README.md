@@ -28,6 +28,8 @@ Each table has a gateway lock. The worker returns its updated view and, when mir
 - `index.html`: retained interface with stable cards, bots, variants, invites and polling.
 - `launch_cluster.py`: starts separate local processes.
 - `benchmark.py`: controlled load generator (no interactive bot delay).
+- `presentation_evaluation.py`: reproduces the controlled scaling and worker-recovery experiments.
+- `test_*.py` and `browser_smoke.py`: backend and browser regression tests.
 
 ## Evaluation
 
@@ -38,6 +40,8 @@ python3 benchmark.py --tables 12 --hands 4 --concurrency 4 --warmup-hands 1 --cs
 ```
 
 Measure actions/s, p95 latency and the size of snapshot payloads. Mirror byte count is serialized JSON size, not wire bytes. Kill the owning worker in a disposable cluster with a surviving worker, then refresh and continue the hand. Without a mirror the table becomes unavailable; with a mirror the state is restored. Run separate machines with authorized private network addresses using `server.py worker --host PRIVATE_IP --port 9001` and `server.py gateway --workers http://WORKER1:9001,http://WORKER2:9001`; set the same POKERDS_WORKER_KEY on all processes. The prior advanced-system results cannot be used as measurements of this simplified design.
+
+To reproduce the complete controlled presentation evaluation locally, run `python3 presentation_evaluation.py` from the repository root. It starts and stops its own disposable local clusters.
 
 ## Next steps (one change at a time)
 
