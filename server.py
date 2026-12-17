@@ -19,6 +19,7 @@ TABLE = re.compile(r"/api/tables/("+ROOM+r")(?:/(join|start|action|control))?")
 INTERNAL = re.compile(r"/internal/("+ROOM+r")/(create|restore|view|join|start|action|control|tick)")
 
 
+#APi exceptions that carries HTTP status code and messages with extra other messages 
 class APIError(Exception):
     def __init__(self, status, message, **extra):
         super().__init__(message)
@@ -42,8 +43,9 @@ def public_origin(value):
     return u.scheme+"://"+u.netloc
 
 
+#one worker can hold many table - each worker can lock to protect concurrent writes 
 class Worker:
-    """One worker holds many tables; one lock protects its in-memory state."""
+    #elements of a worker 
     def __init__(self, shared_secret=None):
         self.tables = {}
         self.lock = threading.Lock()
@@ -57,20 +59,31 @@ class Worker:
     view - returns the state seen by that token 
     join, start, action, control, tick - functions of the game 
     """
+
+    #dispatch from the worker handles request the gateway throughs through the rpc and execute 
+    
     def dispatch(self, method, path, query, data):
+        #runs under self.lock 
         with self.lock:
+            #gets health of the tables 
             if method == "GET" and path == "/health":
                 return 200, {"tables": len(self.tables)}
             match = INTERNAL.fullmatch(path)
+
+            #anything that's not a post just gives a 404 
             if method != "POST" or not match:
                 raise APIError(404, "Unknown worker route")
             ident, action = match.groups()
             epoch = data.get("epoch", 0)
+
             if epoch < self.epoch:
                 raise APIError(409, "Stale gateway epoch", stale=True)
             self.epoch = epoch
             payload = data.get("payload", {})
             token = payload.get("token")
+            #creates a room! 
+
+            #action is essentially reads into the browser post with a JOSn body, which goes throuhg the gateway, and then it parses what the client wants and does what it wants 
             if action == "create":
                 name = payload.get("name")
                 if not isinstance(name, str) or not name.strip() or len(name)>64:
@@ -82,6 +95,8 @@ class Worker:
                               payload.get("unlisted", False))
                 table.populate_bots()
                 result = table.summary()
+
+            #rebuilds teh table from the snapshot 
             elif action == "restore":
                 table = Table.restore(payload["snapshot"])
                 if table.id != ident:
@@ -122,17 +137,19 @@ class Worker:
             return (201 if action in ("create","join") else 200), reply
 
 
+#each entry is the gateway's record of one table 
 class Entry:
     def __init__(self, owner, reply):
         self.owner = owner
         self.lock = threading.RLock()
         self.lost = False
         self.needs_restore = False
-        self.reconcile = False      # set on standby promotion: re-install the acknowledged snapshot
+        self.reconcile = False     
         self.rev = 0                # bumped on every replicated change
-        self.stamp = (0, 0)         # (gateway epoch, rev) of the last change; orders replication
+        self.stamp = (0, 0)      
         self.update(reply)
 
+    #copied from the last commited reply 
     def update(self, reply):
         self.summary = reply["summary"]
         self.version = reply["version"]
@@ -142,53 +159,56 @@ class Entry:
 
 
 class Gateway:
-    """Directory plus optional full-state mirror; a single commit coordinator."""
     def __init__(self, workers, replicas=1, public_url=None, shared_secret=None,
                  peer=None, peer_public=None, standby=False, fail_after=3, monitor_every=.5):
+
+        #if there are no workers, it will raise an error! 
         if not workers or replicas not in (0,1):
             raise ValueError("Need workers and either 0 or 1 gateway copy")
         if standby and not peer:
             raise ValueError("A standby gateway needs --peer")
-        self.workers = workers
-        self.replicas = replicas
-        self.public_url = public_origin(public_url)
-        self.shared_secret = shared_secret
-        self.entries = {}
-        self.lock = threading.Lock()
-        self.next_worker = 0
+        self.workers = workers                      #worker urls, a worker's id is its index here
+        self.replicas = replicas                    #1 keeps a recovery copy of each table at the gateway
+        self.public_url = public_origin(public_url) #this gateway's browser-facing origin, used for cors
+        self.shared_secret = shared_secret          #key sent to workers and the peer
+        self.entries = {}                           #the gateway's record of each table, by id
+        self.lock = threading.Lock()                #mutex!
+        self.next_worker = 0                        #round-robin pointer for placing new tables
         self.metrics = {"commits":0,"failovers":0,"replica_writes":0,"replica_bytes":0}
-        self.stop = threading.Event()
-        # Primary/standby pair. Only the active gateway serves clients; every commit is
-        # pushed to the peer before the browser is answered. A standby that stops hearing
-        # from the active gateway promotes itself with a higher epoch, and workers then
-        # reject the old gateway (fencing), so a revived or partitioned primary cannot
-        # also write.
-        self.peer = peer.rstrip("/") if peer else None
-        self.peer_public = public_origin(peer_public or peer)
+        self.stop = threading.Event()               #set on shutdown to end the background loops
+
+        #the backup gateway - only the active gateway serve clients 
+        self.peer = peer.rstrip("/") if peer else None  #the other gateway, server-to-server url
+        self.peer_public = public_origin(peer_public or peer)   #the other gateway as the browser sees it, for failover
         self.active = not standby
+        #the standby starts lower so the primary wins, and each promotion raises it so workers can reject a stale gateway
         self.epoch = 0 if standby else 1
         self.synced = not standby    # standby: has received the primary's state
         self.peer_ok = False         # peer holds everything we have committed
-        self.misses = 0
-        self.fail_after = fail_after
-        self.monitor_every = monitor_every
+        self.misses = 0                         #missed heartbeats in a row
+        self.fail_after = fail_after            #the standby promotes after this many misses
+        self.monitor_every = monitor_every      #seconds between heartbeats
         self.metrics.update(promotions=0,standby_writes=0,standby_bytes=0)
 
+
+    #locks and increments a metric! 
     def count(self, name, amount=1):
         with self.lock:
             self.metrics[name] = self.metrics.get(name,0)+amount
 
+    #
     def rpc(self, worker, path, data=None):
         headers = {"Content-Type":"application/json"}
         if self.shared_secret:
             headers["X-PokerDS-Worker-Key"] = self.shared_secret
         return self.call(self.workers[worker]+path,data,headers,2)
 
+    #creates an HTTP request 
     def call(self, url, data, headers, timeout):
         req = Request(url,data=None if data is None else json.dumps(data).encode(),headers=headers)
         try:
             with urlopen(req,timeout=timeout) as res:
-                return res.status,json.load(res)
+                return res.status,json.load(res)        #gives a JSON payload 
         except HTTPError as e:
             if e.code>=500:
                 raise Unreachable() from e
@@ -206,7 +226,7 @@ class Gateway:
         return self.rpc(owner,"/internal/"+ident+"/"+action,
                         {"payload":payload,"mirror":bool(self.replicas),"epoch":self.epoch})
 
-    # ---- gateway pair -------------------------------------------------
+    # gateway pair 
     def peer_call(self, path, data=None):
         headers = {"Content-Type":"application/json"}
         if self.shared_secret:
@@ -267,12 +287,14 @@ class Gateway:
                 batch[ident] = self.entry_state(entry)
         self.push(batch)
 
+    #standby takes the tables pushed by the active gateway
     def accept(self, data):
-        """Standby side of replication."""
         epoch = data["epoch"]
         with self.lock:
+            #reject an old gateway or a second active
             if epoch<self.epoch or (self.active and epoch==self.epoch):
                 raise APIError(409,"Stale gateway epoch",stale=True)
+            #higher epoch wins, so step down
             if self.active:
                 self.active = False
             self.epoch = epoch
@@ -280,6 +302,7 @@ class Gateway:
             for ident,s in data["entries"].items():
                 stamp = tuple(s["stamp"])
                 old = self.entries.get(ident)
+                #skip pushes older than what we have
                 if old and stamp<old.stamp:
                     continue
                 reply = dict(summary=s["summary"],version=s["version"],deadline=s["deadline"],
@@ -290,12 +313,13 @@ class Gateway:
                 entry.rev = stamp[1]
                 entry.needs_restore = False
                 self.entries[ident] = entry
+            #we have the active's state, so we can promote safely
             self.synced = True
             self.misses = 0
         return {"ok":True}
 
+    #Standby: promote once the active gateway has been silent too long
     def watch_peer(self):
-        """Standby: promote once the active gateway has been silent too long."""
         try:
             self.peer_call("/internal/gateway-status")
             self.misses = 0
@@ -304,6 +328,7 @@ class Gateway:
             if self.synced and self.misses>=self.fail_after:
                 self.promote()
 
+    #a heartbeat loop - monitor_every runs every 0.5 seconds 
     def peer_loop(self):
         while not self.stop.wait(self.monitor_every):
             if not self.peer:
@@ -314,6 +339,7 @@ class Gateway:
             else:
                 self.watch_peer()
 
+    #add gateway level metadata such as worker and replication target 
     def decorate(self, result, entry):
         result = dict(result)
         target = result.get("state",result)
@@ -322,6 +348,7 @@ class Gateway:
                       standby_synced=self.peer_ok)
         return result
 
+    #worker's committed reply to the gateway's entry 
     def record(self, entry, reply):
         entry.update(reply)
         self.count("commits")
@@ -329,6 +356,7 @@ class Gateway:
             self.count("replica_writes")
             self.count("replica_bytes",len(json.dumps(entry.snapshot).encode()))
 
+    #copise the entry list under the lock and then gets teh healht of each worker from them retunring id, online, and table 
     def health(self):
         rows=[]
         with self.lock:
@@ -342,6 +370,7 @@ class Gateway:
             rows.append(dict(id=i,online=online,tables=sum(e.owner==i and not e.lost for e in entries),replicas=0))
         return rows
 
+    #creats a new table 
     def create(self, data):
         # The small directory lock is not held during network I/O.
         with self.lock:
@@ -363,14 +392,14 @@ class Gateway:
             return code,self.decorate(reply["result"],entry)
         raise APIError(503,"No worker available")
 
+    #moves a table off teh dead worker 
     def recover(self, ident, entry):
-        # If no mirror exists, we cannot know the last committed state.
+        # if no mirror exists, we cannot know the last committed state.
         if entry.snapshot is None:
             entry.lost=True
             self.replicate(ident,entry)
             raise APIError(503,"Table unavailable; no recovery copy")
-        # Restore the last state acknowledged by the gateway, not an uncertain
-        # update left on a failed worker. The old worker is no longer routed to.
+        # restore the last state acknowledged by the gateway, not an uncertain update left on a failed worker. the old worker is no longer routed to.
         for owner in range(len(self.workers)):
             if owner==entry.owner:
                 continue
@@ -385,33 +414,43 @@ class Gateway:
             return
         raise APIError(503,"No replacement worker available")
 
+    #sends one request for a table to the worker that owns it - fails over to another worker if that one is dead
+    #the entry lock means only one request per table is in flight at a time
     def route(self, ident, entry, action, payload):
         with entry.lock:
+
+            #recover already found no mirror, so there is nothing to serve
             if entry.lost:
                 raise APIError(503,"Table unavailable; no recovery copy")
             if entry.reconcile:
-                # New active gateway: the old one may have committed to the worker without
-                # replicating. Put the acknowledged state back before serving.
+                # new gateway: the old one may have committed to the worker without replicating. Put the acknowledged state back before serving.
                 entry.reconcile=False
                 if entry.snapshot is not None and not entry.needs_restore:
                     try:
                         self.execute(entry.owner,ident,"restore",{"snapshot":entry.snapshot})
                     except Unreachable:
                         entry.needs_restore=True
+                        
+            #an earlier failure left the table without a live owner, so move it first
             if entry.needs_restore:
                 self.recover(ident,entry)
             try:
                 code,reply=self.execute(entry.owner,ident,action,payload)
             except Unreachable:
+                #the owner died, so restore from the mirror on another worker and retry once
                 entry.needs_restore=True
                 self.recover(ident,entry)
                 try:
                     code,reply=self.execute(entry.owner,ident,action,payload)
                 except Unreachable as e:
+                    #the replacement is gone too, so the next request tries recovery again
                     entry.needs_restore=True
                     raise APIError(503,"Replacement worker unavailable") from e
+            #a view changes nothing, so there is nothing to record or replicate
             if action=="view":
                 return code,self.decorate(reply,entry)
+            
+            #only a new version is a commit, so record it and refresh the mirror (and the standby) before replying
             if reply["version"]!=entry.version:
                 self.record(entry,reply)
                 self.replicate(ident,entry)
@@ -419,17 +458,27 @@ class Gateway:
 
     #dispatch for gateway - the public router - decides where the request goes
     def dispatch(self, method, path, query, data):
+        #these routes answer even on the standby, so the browser and the peer can find the active gateway
+        #config tells the browser its own url and which gateway to fail over to
         if method=="GET" and path=="/api/config":
             return 200,{"public_url":self.public_url,"retry_receipts":False,"active":self.active,
                         "failover":[self.peer_public] if self.peer_public else []}
+        
+        #the peer polls this to see who is active, the epoch and if the standby is synced
         if method=="GET" and path=="/internal/gateway-status":
             return 200,{"active":self.active,"epoch":self.epoch,"synced":self.synced}
+        
+        #the active gateway pushes table snapshots here so the standby can take over
         if method=="POST" and path=="/internal/replicate":
             return 200,self.accept(data)
+       
+       #everything below is for clients, and only the active gateway serves them
         if not self.active:
             raise APIError(503,"Standby gateway; not serving clients",standby=True)
         if method=="GET" and path=="/api/workers":
             return 200,{"workers":self.health(),"policy":"round-robin"}
+       
+        #copy under the lock so the routes below don't hold it while they work
         with self.lock:
             entries=list(self.entries.values())
             metrics=dict(self.metrics)
@@ -438,11 +487,17 @@ class Gateway:
                             role="active" if self.active else "standby",epoch=self.epoch,
                             standby_synced=self.peer_ok,
                             policy="round-robin",replication="snapshot" if self.replicas else "none")
+       
+        #the lobby list hides unlisted tables and tables whose worker is lost
         if method=="GET" and path=="/api/tables":
             return 200,{"tables":[self.decorate(e.summary,e) for e in entries
                                  if not e.summary["unlisted"] and not e.lost]}
+       
+        #creates a table, the gateway picks the worker
         if method=="POST" and path=="/api/tables":
             return self.create(data)
+       
+        #anything left must be /api/tables/<room> or /api/tables/<room>/<action>
         match=TABLE.fullmatch(path)
         if not match:
             raise APIError(404,"Unknown gateway route")
@@ -451,12 +506,15 @@ class Gateway:
             entry=self.entries.get(ident)
         if not entry:
             raise APIError(404,"Table not found")
+        #a GET with no action is the table view, the token (from the query) decides which seat's cards are shown
         if method=="GET" and action is None:
             return self.route(ident,entry,"view",{"token":query.get("token",[None])[0]})
+        #a POST with an action (join, start, action, control) is forwarded to the worker that owns the table
         if method=="POST" and action:
             return self.route(ident,entry,action,data)
         raise APIError(405,"Method not allowed")
 
+    #enforces turn deadlines to the server to make sure the player/bots moves, even if no browser is connected 
     def maintenance(self):
         # One periodic loop handles bots and human deadlines, not the browser.
         while not self.stop.wait(.25):
@@ -476,6 +534,7 @@ class Gateway:
                     entry.lock.release()
 
 
+#HTTP front end 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*_):
         pass  # Seat tokens appear in private view URLs.
@@ -483,36 +542,45 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):self.handle_request("GET")
     def do_POST(self):self.handle_request("POST")
 
+    #will be used in main 
     def handle_request(self,method):
-        app=self.server.app
+        app=self.server.app     #the Worker or Gateway this server runs
         parsed=urlsplit(self.path)
+        #workers and /internal/ routes are server-to-server only
         guarded=isinstance(app,Worker) or (isinstance(app,Gateway) and parsed.path.startswith("/internal/"))
+        #authentication
         if guarded and app.shared_secret:
             if not hmac.compare_digest(self.headers.get("X-PokerDS-Worker-Key",""),app.shared_secret):
                 self.send_error(403)
                 return
+
+        #the gateway serves the browser page for the lobby and for table links
         if method=="GET" and isinstance(app,Gateway) and (parsed.path=="/" or re.fullmatch("/table/"+ROOM+"/?",parsed.path)):
             body=Path(__file__).with_name("index.html").read_bytes()
             return self.respond(200,body,"text/html; charset=utf-8")
         try:
             data={}
             if method=="POST":
-                size=int(self.headers.get("Content-Length","0"))
+                size=int(self.headers.get("Content-Length","0"))       #size must be between 1 byte and 2MB - so it doesn't get too big, if not, it will raise an error 
                 if not 0<size<=2_000_000:
                     raise ValueError("Invalid body size")
                 data=json.loads(self.rfile.read(size))
                 if not isinstance(data,dict):
                     raise ValueError("Expected JSON object")
+            #the app does the real work and returns (status, result)
             code,result=app.dispatch(method,parsed.path,parse_qs(parsed.query),data)
+        #error mapping 
         except APIError as e:
-            code,result=e.status,{"error":str(e),**e.extra}
+            code,result=e.status,{"error":str(e),**e.extra}         #clients get teh status code and a JSON body 
         except (ValueError,TypeError,KeyError) as e:
             code,result=400,{"error":str(e)}
         self.respond(code,json.dumps(result).encode(),"application/json")
 
+    #a quick permission check before executing the request 
     def do_OPTIONS(self):
         self.respond(204,b"","text/plain")
 
+    #respond sends the response 
     def respond(self,code,body,kind):
         self.send_response(code)
         # Browsers fail over between the two gateway origins, so each allows the other.
